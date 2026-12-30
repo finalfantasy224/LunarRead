@@ -32,12 +32,15 @@ export function pickVoice(voices, { lang = 'zh', name = '' } = {}) {
     const exact = list.find((voice) => voice.name === name);
     if (exact) return exact;
   }
-  const zh = list.filter((voice) => /^zh|chinese|中文|普通话/i.test(`${voice.lang} ${voice.name}`));
+  const zh = list.filter((voice) => /^zh|chinese|中文|普通话|cmn|mandarin/i.test(`${voice.lang} ${voice.name}`));
+  // 本地语音优先：网络语音（Google）在无外网时完全不出声
+  const localZh = zh.filter((voice) => voice.localService === true);
+  if (lang === 'zh' && localZh.length) return localZh[0];
   if (lang === 'zh' && zh.length) {
-    // 优先带 "Natural/Google/晓/美" 这类质量更好的嗓音
     return zh.find((voice) => /natural|google|晓|美|女/i.test(voice.name)) || zh[0];
   }
-  return null;
+  const local = list.filter((voice) => voice.localService === true);
+  return local[0] || null;
 }
 
 /**
@@ -48,7 +51,7 @@ export function pickVoice(voices, { lang = 'zh', name = '' } = {}) {
  * @param {(index: number, text: string) => void} [options.onSegment]
  * @param {() => void} [options.onEnd] 全部读完
  */
-export function createTts({ doc = document, onState = () => {}, onSegment = () => {}, onEnd = () => {} } = {}) {
+export function createTts({ doc = document, onState = () => {}, onSegment = () => {}, onError = () => {}, onEnd = () => {} } = {}) {
   const win = doc.defaultView || globalThis;
   const synth = win.speechSynthesis;
   const Utterance = win.SpeechSynthesisUtterance;
@@ -61,6 +64,7 @@ export function createTts({ doc = document, onState = () => {}, onSegment = () =
   let voiceName = '';
   let lang = 'zh';
   let generation = 0; // 每次 stop/load 递增，用来丢弃过期的 onend 回调
+  let watchdog = 0;
 
   const setState = (next) => {
     if (state === next) return;
@@ -80,8 +84,16 @@ export function createTts({ doc = document, onState = () => {}, onSegment = () =
     }
   }
 
+  function clearWatchdog() {
+    if (watchdog) {
+      win.clearTimeout(watchdog);
+      watchdog = 0;
+    }
+  }
+
   function speakFrom(at) {
     if (!supported) return;
+    clearWatchdog();
     if (at >= segments.length) {
       setState('idle');
       index = 0;
@@ -104,14 +116,21 @@ export function createTts({ doc = document, onState = () => {}, onSegment = () =
       utterance.lang = voice.lang || utterance.lang;
     }
     utterance.onend = () => {
+      clearWatchdog();
       if (token !== generation) return;
       speakFrom(at + 1);
     };
     utterance.onerror = (event) => {
+      clearWatchdog();
       if (token !== generation) return;
       // 用户取消时会走到这里（interrupted/canceled）：不要当成结束处理
       if (event?.error === 'interrupted' || event?.error === 'canceled') return;
       setState('idle');
+      try {
+        onError(event?.error || 'synthesis-failed', { text, voice: voice ? voice.name : null });
+      } catch {
+        /* 忽略 */
+      }
     };
     try {
       onSegment(at, text);
@@ -120,6 +139,18 @@ export function createTts({ doc = document, onState = () => {}, onSegment = () =
     }
     synth.speak(utterance);
     setState('playing');
+    // 网络语音在连不上服务器时既不报错也不出声：1.5 秒还没进入播放就当失败
+    watchdog = win.setTimeout(() => {
+      watchdog = 0;
+      if (token !== generation) return;
+      if (synth.speaking || synth.pending) return;
+      setState('idle');
+      try {
+        onError('not-started', { text, voice: voice ? voice.name : null });
+      } catch {
+        /* 忽略 */
+      }
+    }, 1500);
   }
 
   return {
@@ -167,6 +198,7 @@ export function createTts({ doc = document, onState = () => {}, onSegment = () =
     },
     stop() {
       if (!supported) return;
+      clearWatchdog();
       generation += 1;
       try {
         synth.cancel();
@@ -200,6 +232,47 @@ export function createTts({ doc = document, onState = () => {}, onSegment = () =
       return voiceName;
     },
     voices,
+    /**
+     * 预先探一下语音服务到底能不能出声（网络语音连不上时既不报错也不结束）。
+     * 用静音的一句短话探测，用户听不到；超时就认为不可用。
+     */
+    probe({ timeoutMs = 4000 } = {}) {
+      return new Promise((resolve) => {
+        if (!supported) {
+          resolve(false);
+          return;
+        }
+        const utterance = new Utterance('朗读');
+        utterance.volume = 0;
+        utterance.rate = 1;
+        let settled = false;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          win.clearTimeout(timer);
+          try {
+            onState('idle');
+          } catch {
+            /* 忽略 */
+          }
+          resolve(ok);
+        };
+        const timer = win.setTimeout(() => finish(false), timeoutMs);
+        utterance.onend = () => finish(true);
+        utterance.onerror = () => finish(false);
+        try {
+          synth.speak(utterance);
+        } catch {
+          finish(false);
+        }
+      });
+    },
+    /** {total, local, network}：用来判断「有没有声音」这件事靠不靠得住 */
+    voiceInfo() {
+      const list = voices();
+      const local = list.filter((voice) => voice.localService === true).length;
+      return { total: list.length, local, network: list.length - local };
+    },
     destroy() {
       this.stop();
       segments = [];

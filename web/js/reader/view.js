@@ -164,9 +164,11 @@ export function createView({ host, prefs, handlers = {} }) {
   ttsRate.setAttribute('aria-label', '朗读语速');
   const ttsVoiceSel = el(doc, 'select', 'lr-tts-voice');
   ttsVoiceSel.setAttribute('aria-label', '朗读音色');
+  const ttsSample = button(doc, 'lr-btn lr-tts-sample', '试听');
+  ttsSample.title = '用当前音色念一句，先确认有没有声音';
   const ttsBar = el(doc, 'div', 'lr-ttsbar');
   ttsBar.hidden = true;
-  ttsBar.append(ttsPlay, ttsRate, ttsRateLabel, ttsVoiceSel, ttsStop);
+  ttsBar.append(ttsPlay, ttsRate, ttsRateLabel, ttsVoiceSel, ttsSample, ttsStop);
   /* ------------------------------------------------------------- Aa 面板 */
   function segmented(options, apply) {
     const wrap = el(doc, 'div', 'lr-seg');
@@ -652,7 +654,11 @@ export function createView({ host, prefs, handlers = {} }) {
     const zh = list.filter((voice) => /^zh|chinese|中文|普通话/i.test(`${voice.lang} ${voice.name}`));
     const rest = list.filter((voice) => !zh.includes(voice));
     const options = [...zh, ...rest].map((voice) =>
-      Object.assign(doc.createElement('option'), { value: voice.name, textContent: `${voice.name} · ${voice.lang}` }));
+      Object.assign(doc.createElement('option'), {
+        value: voice.name,
+        // 标出「网络」语音：这类声音要靠外网，断网就是静音
+        textContent: `${voice.name} · ${voice.lang}${voice.localService ? '' : ' · 网络'}`,
+      }));
     ttsVoiceSel.replaceChildren(...options);
     const known = current.ttsVoice && list.some((voice) => voice.name === current.ttsVoice);
     const preferred = known ? current.ttsVoice : (zh[0] && zh[0].name) || '';
@@ -679,6 +685,10 @@ export function createView({ host, prefs, handlers = {} }) {
         paintSegment(found.range);
         revealRange(found.range);
       },
+      onError(code, info) {
+        paintSegment(null);
+        toast(ttsErrorMessage(code, info), { duration: 5200 });
+      },
       onEnd() {
         toast('本章读完了');
         paintSegment(null);
@@ -693,7 +703,45 @@ export function createView({ host, prefs, handlers = {} }) {
     return tts;
   }
 
-  function startTts() {
+  /** 把 speechSynthesis 的错误码翻译成能照着做的中文提示 */
+  function ttsErrorMessage(code) {
+    const info = tts ? tts.voiceInfo() : { total: 0, local: 0, network: 0 };
+    switch (code) {
+      case 'not-allowed':
+        return '浏览器拦住了播放：先点一下页面任意位置，再按「听」或 T';
+      case 'not-started':
+        return info.local === 0
+          ? '语音没有响起来：本机只有网络语音（Google），而这个网络连不上它的服务器'
+          : '语音没有响起来，检查系统音量与语音包后重试';
+      case 'network':
+      case 'synthesis-failed':
+        return info.local === 0
+          ? '这台机器只有「网络语音」，而它连不上服务器，所以没有声音。装本地语音包，或用 Chrome 的 --enable-speech-dispatcher 启动'
+          : '语音合成失败，换个音色再试';
+      case 'voice-unavailable':
+      case 'language-unavailable':
+        return '所选语音不可用，换一个音色试试';
+      case 'audio-busy':
+        return '音频设备被占用，稍后再试';
+      default:
+        return `朗读失败（${code || '未知原因'}），可以点「试听」排查`;
+    }
+  }
+
+  /** 没有可用语音时不要假装在播，直接告诉用户缺什么 */
+  function ttsReadyOrWarn() {
+    const info = tts.voiceInfo();
+    if (info.total === 0) {
+      toast('系统里没有可用的语音包：macOS 在「系统设置 → 辅助功能 → 朗读内容」下载；Linux 装 speech-dispatcher + espeak-ng 后用 --enable-speech-dispatcher 启动 Chrome', { duration: 6000 });
+      return false;
+    }
+    if (info.local === 0 && info.network > 0) {
+      toast('当前只有网络语音（Google），外网不通时没有声音。建议安装本地语音包，详见 README 的「朗读没声音」', { duration: 6000 });
+    }
+    return true;
+  }
+
+  async function startTts() {
     if (!ttsSupported) {
       toast('当前浏览器不支持朗读');
       return;
@@ -704,6 +752,16 @@ export function createView({ host, prefs, handlers = {} }) {
       return;
     }
     const engine = ensureTts();
+    if (engine.state === 'idle' && !ttsReadyOrWarn()) return;
+    if (engine.state === 'idle' && engine.voiceInfo().local === 0) {
+      // 只有网络语音时先静音探测一次，避免"按了没反应又没提示"
+      toast('正在检查语音服务…', { duration: 2000 });
+      const ok = await engine.probe({ timeoutMs: 4000 });
+      if (!ok) {
+        toast('语音服务连不上：本机没有本地语音包，网络语音又访问不到服务器。装本地语音包或换用支持的浏览器', { duration: 6000 });
+        return;
+      }
+    }
     if (engine.state === 'idle') {
       ttsRawText = text;
       ttsOffset = 0;
@@ -749,6 +807,18 @@ export function createView({ host, prefs, handlers = {} }) {
     const rate = tts ? tts.setRate(ttsRate.value) : Number(ttsRate.value) || 1;
     ttsRateLabel.textContent = `语速 ${rate.toFixed(1)}×`;
     setPrefs({ ttsRate: rate });
+  });
+  ttsSample.addEventListener('click', () => {
+    if (!ttsSupported) {
+      toast('当前浏览器不支持朗读');
+      return;
+    }
+    const engine = ensureTts();
+    if (!ttsReadyOrWarn()) return;
+    engine.stop();
+    const sample = /[\u4e00-\u9fa5]/.test(content.textContent || '') ? '朗读测试，一二三四五。' : 'This is a speech test.';
+    engine.load(sample);
+    engine.play();
   });
   ttsVoiceSel.addEventListener('change', () => {
     if (tts) tts.setVoice(ttsVoiceSel.value);
