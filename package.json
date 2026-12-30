@@ -1,0 +1,18 @@
+{
+  "name": "lunarread",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "月读 LunarRead — 自托管的聚合电子书阅读器：多书源搜索、书架、阅读进度跨设备同步",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node server/main.js",
+    "dev": "node --watch server/main.js"
+  },
+  "dependencies": {
+    "iconv-lite": "^0.6.3",
+    "node-html-parser": "^9.0.25"
+  }
+}

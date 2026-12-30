@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192" role="img" aria-label="月读 LunarRead">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b1f28"/>
+      <stop offset="1" stop-color="#0e0f13"/>
+    </linearGradient>
+    <linearGradient id="moon" x1="0.2" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#f2cd94"/>
+      <stop offset="1" stop-color="#d99a4e"/>
+    </linearGradient>
+  </defs>
+  <rect width="192" height="192" rx="44" fill="url(#bg)"/>
+  <circle cx="118" cy="62" r="34" fill="url(#moon)" opacity="0.14"/>
+  <path d="M118 30a32 32 0 1 0 0 64 38 38 0 0 1 0-64Z" fill="url(#moon)"/>
+  <path d="M44 132h104" stroke="#e8b06a" stroke-width="6" stroke-linecap="round" opacity="0.55"/>
+  <path d="M56 118c11-7 22-7 33 0 11-7 22-7 33 0" stroke="#e9e6df" stroke-width="5" stroke-linecap="round" fill="none" opacity="0.85"/>
+  <circle cx="49" cy="70" r="3.4" fill="#e9e6df" opacity="0.6"/>
+  <circle cx="66" cy="45" r="2.4" fill="#e9e6df" opacity="0.4"/>
+</svg>

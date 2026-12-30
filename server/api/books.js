@@ -1,0 +1,387 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  findBookForUser,
+  getBookById,
+  getProgress,
+  insertBook,
+  paths,
+  readChapterCache,
+  saveProgress,
+  updateBook,
+  writeChapterCache,
+} from '../lib/db.js';
+import {
+  clampInt,
+  randomId,
+  splitBookId,
+} from '../lib/util.js';
+import {
+  downloadBookFile,
+  exploreAll,
+  fetchBookDetail,
+  fetchChapter,
+  proxyImage,
+  LOCAL_SOURCE_ROW,
+  searchAll,
+  searchStream,
+  selectSourceRows,
+  sourceRowFor,
+} from '../sources/index.js';
+import { badRequest, notFound, sendJson, sendOk, sourceFailed } from '../lib/router.js';
+
+const CHAPTER_FRESH_MS = 6 * 3600 * 1000;
+
+/** 书源侧失败统一变成 502，前端能显示可读原因并重试 */
+async function withSourceError(work) {
+  try {
+    return await work();
+  } catch (error) {
+    if (error?.status) throw error;
+    throw Object.assign(new Error(String(error?.message || error)), { status: 502, code: 'SOURCE_FAILED' });
+  }
+}
+
+function chaptersOf(record) {
+  try {
+    return JSON.parse(record.chapters_json || '[]');
+  } catch {
+    return [];
+  }
+}
+
+function serializeBook(record, sourceRow) {
+  const chapters = chaptersOf(record);
+  const format = record.format || 'stream';
+  return {
+    id: record.id,
+    sourceId: record.source_id,
+    sourceName: sourceRow?.name || record.source_id,
+    key: record.key,
+    title: record.title,
+    author: record.author || '',
+    cover: record.cover || null,
+    summary: record.summary || null,
+    lang: record.lang || null,
+    format,
+    mode: format === 'stream' ? 'stream' : 'file',
+    url: record.url || null,
+    totalChapters: record.total_chapters || chapters.length,
+    chapters,
+    fileUrl: format === 'stream' ? null : `/api/book/${record.id}/file`,
+    cached: Boolean(record.cached),
+    pinned: Boolean(record.pinned),
+    inShelf: Boolean(record.in_shelf),
+    addedAt: record.created_at,
+  };
+}
+
+/** 从「书目卡片 id」或「书架记录 id」定位到 books 记录；必要时向书源取详情 */
+async function resolveRecord(user, id, { refresh = false } = {}) {
+  let record = getBookById(id);
+  let sourceRow = record
+    ? record.source_id === 'local'
+      ? LOCAL_SOURCE_ROW
+      : sourceRowFor(user, record.source_id)
+    : null;
+
+  if (!record) {
+    const parts = splitBookId(id);
+    if (!parts) throw notFound('书籍不存在');
+    sourceRow = sourceRowFor(user, parts.sourceId);
+    if (!sourceRow) throw notFound('书源不存在或已停用');
+    record = findBookForUser(user.id, parts.sourceId, parts.key);
+    if (!record) {
+      const detail = await withSourceError(() => fetchBookDetail({ sourceRow, key: parts.key }));
+      record = insertBook({
+        id: randomId(12),
+        userId: user.id,
+        sourceId: sourceRow.id,
+        key: parts.key,
+        title: detail.title,
+        author: detail.author,
+        cover: detail.cover,
+        summary: detail.summary,
+        lang: detail.lang,
+        format: detail.format,
+        url: detail.mode === 'file' ? detail.fileUrl || detail.url : detail.url,
+        downloads: detail.downloads,
+        chapters: detail.chapters,
+        totalChapters: detail.totalChapters,
+        inShelf: false,
+      });
+    }
+  }
+
+  if (!sourceRow) throw notFound('书源不存在或已停用');
+
+  // 目录缺失或过期时刷新
+  const chapters = chaptersOf(record);
+  const unchangedFreshness =
+    Date.now() - new Date(record.updated_at).getTime() > CHAPTER_FRESH_MS;
+  const stale =
+    refresh ||
+    (record.format === 'stream'
+      ? chapters.length === 0 || unchangedFreshness
+      : // 整本文件：还没缓存且没有候选下载地址时补一次详情（老记录可能只有页面链接）
+        (!record.cached && !record.downloads_json));
+  if (stale) {
+    try {
+      const detail = await withSourceError(() => fetchBookDetail({ sourceRow, key: record.key }));
+      record = updateBook(record.id, {
+        title: record.title || detail.title,
+        author: record.author || detail.author,
+        cover: record.cover || detail.cover,
+        summary: record.summary || detail.summary,
+        chapters: detail.chapters.length ? detail.chapters : chapters,
+        totalChapters: detail.totalChapters || record.total_chapters,
+        url: detail.mode === 'file' ? detail.fileUrl || detail.url : detail.url || record.url,
+        downloads: detail.downloads || [],
+        format: detail.format || record.format,
+      });
+    } catch (error) {
+      if (chapters.length === 0) throw sourceFailed(`取目录失败：${error.message}`);
+      // 有旧目录就先顶着用
+    }
+  }
+  return { record, sourceRow };
+}
+
+function mimeFor(filePath) {
+  return /\.epub$/i.test(filePath) ? 'application/epub+zip' : 'text/plain; charset=utf-8';
+}
+
+function streamFile(res, filePath, filename) {
+  const stat = fs.statSync(filePath);
+  res.writeHead(200, {
+    'content-type': mimeFor(filePath),
+    'content-length': stat.size,
+    'content-disposition': `inline; filename*=UTF-8''${encodeURIComponent(filename || path.basename(filePath))}`,
+    'cache-control': 'private, max-age=3600',
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function downloadCandidates(record) {
+  const urls = [];
+  if (record.url) urls.push(record.url);
+  try {
+    for (const item of JSON.parse(record.downloads_json || '[]')) {
+      if (item?.url && /\.(epub|txt)(\?|$)/i.test(item.url)) urls.push(item.url);
+    }
+  } catch {
+    /* 旧记录没有候选列表 */
+  }
+  return [...new Set(urls)];
+}
+
+async function ensureFile(record) {
+  if (record.file_path && fs.existsSync(record.file_path)) return record;
+  const candidates = downloadCandidates(record);
+  if (candidates.length === 0) throw badRequest('这本书没有可下载的文件地址');
+
+  let lastError = null;
+  for (const url of candidates) {
+    try {
+      // 单个候选只给 60 秒，超时就换下一个，避免卡在某个慢镜像上
+      const { buffer, ext } = await downloadBookFile({ url, timeoutMs: 60000 });
+      if (buffer.length < 1024) throw new Error('下载到的文件太小，可能不是正文');
+      // 防人机验证页：HTML 页面的开头是 '<'
+      const head = buffer.subarray(0, 64).toString('latin1').trimStart();
+      if (head.startsWith('<')) throw new Error('站点返回了网页而不是书文件（可能需要人机验证）');
+      const target = path.join(paths.books, `${record.id}.${ext}`);
+      fs.writeFileSync(target, buffer);
+      return updateBook(record.id, { filePath: target, cached: true, format: ext, url });
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw Object.assign(new Error(`下载失败：${lastError?.message || '未知原因'}`), { status: 502, code: 'SOURCE_FAILED' });
+}
+
+export function registerBookRoutes(router) {
+  router.get('/api/search', async ({ query, res, user }) => {
+    const q = String(query.q || '').trim();
+    if (!q) throw badRequest('请输入搜索词');
+    const limit = clampInt(query.limit, 1, 30, 12);
+    const rows = selectSourceRows(user, query.sources);
+    if (rows.length === 0) throw badRequest('没有启用的书源');
+    const result = await searchAll({ q, sources: rows, limit });
+    sendOk(res, result);
+  });
+
+  // 流式搜索（SSE）：每个源一回来就推一条 group，慢源不再拖住快源。
+  // /api/search 保留给不支持 SSE 的客户端兜底。
+  router.get('/api/search/stream', async ({ req, res, query, user }) => {
+    const q = String(query.q || '').trim();
+    if (!q) throw badRequest('请输入搜索词');
+    const limit = clampInt(query.limit, 1, 30, 12);
+    // 停用的源不参与流式搜索，totalSources 按真正会跑的源数算
+    const rows = selectSourceRows(user, query.sources).filter((row) => row.enabled);
+    if (rows.length === 0) throw badRequest('没有启用的书源');
+
+    // 这些头必须在第一条事件前写好：no-transform + x-accel-buffering 让 nginx 之类不攒包
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+
+    let gone = false; // 客户端断开或流已收尾，之后不再写
+    const markGone = () => {
+      if (!res.writableEnded) gone = true;
+    };
+    req.on('close', markGone);
+    res.on('close', markGone);
+    res.on('error', markGone); // 断开时的 EPIPE/ECONNRESET 不能冒成未捕获异常
+
+    /** 逐条 flush 一个 SSE 事件；断开之后一律空操作，绝不抛错 */
+    const send = (event, data) => {
+      if (gone || res.writableEnded || res.destroyed) {
+        gone = true;
+        return;
+      }
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    // 15 秒一次注释心跳，防止中间代理按空闲超时断流
+    const ping = setInterval(() => {
+      if (gone || res.writableEnded || res.destroyed) return;
+      res.write(': ping\n\n');
+    }, 15_000);
+    ping.unref?.();
+
+    try {
+      send('start', { query: q, totalSources: rows.length });
+      const result = await searchStream({
+        q,
+        sources: rows,
+        limit,
+        // 客户端走了以后 onGroup 退化成 no-op，剩下的源照常跑完只是不写
+        onGroup: async (group) => {
+          send('group', group);
+        },
+      });
+      send('done', result);
+    } catch (error) {
+      // 只有整体性失败才发 error（单源失败已经在 group.error 里）
+      send('error', { code: error?.code || 'SOURCE_FAILED', message: String(error?.message || error) });
+    } finally {
+      clearInterval(ping);
+      if (!gone && !res.writableEnded && !res.destroyed) res.end();
+    }
+  });
+
+  router.get('/api/explore', async ({ query, res, user }) => {
+    const rows = selectSourceRows(user, query.sources);
+    const limit = clampInt(query.limit, 1, 30, 12);
+    const result = await exploreAll({ sources: rows, limit });
+    sendOk(res, result);
+  });
+
+  router.get('/api/book/:id', async ({ params, res, user }) => {
+    const { record, sourceRow } = await resolveRecord(user, params.id, {
+      refresh: params.id ? false : false,
+    });
+    const progress = getProgress(user.id, record.id);
+    sendOk(res, { book: serializeBook(record, sourceRow), inShelf: Boolean(record.in_shelf), progress });
+  });
+
+  router.get('/api/book/:id/chapter/:idx', async ({ params, res, user }) => {
+    const { record, sourceRow } = await resolveRecord(user, params.id);
+    if (record.format !== 'stream') throw badRequest('整本文件书源由浏览器解析，无分章接口');
+    const chapters = chaptersOf(record);
+    const idx = clampInt(params.idx, 0, Math.max(chapters.length - 1, 0), 0);
+    const chapter = chapters[idx];
+    if (!chapter) throw notFound('章节不存在');
+
+    const cached = readChapterCache(record.id, idx);
+    if (cached && cached.html) {
+      return sendOk(res, {
+        index: idx,
+        title: cached.title || chapter.title,
+        html: cached.html,
+        prev: idx > 0 ? idx - 1 : null,
+        next: idx + 1 < chapters.length ? idx + 1 : null,
+        total: chapters.length,
+      });
+    }
+
+    try {
+      const result = await fetchChapter({ sourceRow, book: record, chapter });
+      writeChapterCache(record.id, idx, result.title, result.html);
+      sendOk(res, {
+        index: idx,
+        title: result.title || chapter.title,
+        html: result.html,
+        prev: idx > 0 ? idx - 1 : null,
+        next: idx + 1 < chapters.length ? idx + 1 : null,
+        total: chapters.length,
+      });
+    } catch (error) {
+      throw sourceFailed(String(error?.message || error));
+    }
+  });
+
+  router.get('/api/book/:id/file', async ({ params, res, user }) => {
+    const { record } = await resolveRecord(user, params.id);
+    if (record.format === 'stream') throw badRequest('该书籍没有整本文件');
+    const ready = await ensureFile(record);
+    streamFile(res, ready.file_path, `${record.title}.${ready.format}`);
+  });
+
+  router.post('/api/book/:id/cache', async ({ params, res, user }) => {
+    const { record, sourceRow } = await resolveRecord(user, params.id);
+    if (record.format !== 'stream') {
+      const ready = await ensureFile(record);
+      const size = fs.statSync(ready.file_path).size;
+      return sendOk(res, { cached: true, size, chapters: 0 });
+    }
+    // 分章源：预取前几章，方便离线试读
+    const chapters = chaptersOf(record);
+    const until = Math.min(chapters.length, 5);
+    let done = 0;
+    for (let idx = 0; idx < until; idx += 1) {
+      if (readChapterCache(record.id, idx)) {
+        done += 1;
+        continue;
+      }
+      try {
+        const result = await fetchChapter({ sourceRow, book: record, chapter: chapters[idx] });
+        writeChapterCache(record.id, idx, result.title, result.html);
+        done += 1;
+      } catch {
+        break;
+      }
+    }
+    sendOk(res, { cached: done > 0, size: null, chapters: done });
+  });
+
+  router.post('/api/book/:id/refresh', async ({ params, res, user }) => {
+    const { record, sourceRow } = await resolveRecord(user, params.id, { refresh: true });
+    sendOk(res, { book: serializeBook(record, sourceRow) });
+  });
+
+  router.get('/api/img', async ({ query, res }) => {
+    const url = String(query.url || '');
+    if (!url) throw badRequest('缺少 url');
+    const image = await proxyImage(url, paths.covers);
+    res.writeHead(200, {
+      'content-type': image.type || 'image/jpeg',
+      'content-length': image.buffer.length,
+      'cache-control': 'public, max-age=604800',
+    });
+    res.end(image.buffer);
+  });
+
+  router.get(
+    '/api/health',
+    async ({ res }) => {
+      sendOk(res, { ok: true, version: '0.1.0', uptime: Math.round(process.uptime()) });
+    },
+    { public: true },
+  );
+}
+
+export { resolveRecord, serializeBook, chaptersOf };

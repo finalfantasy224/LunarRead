@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  boot:
+    name: 语法检查 + 启动自检
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      - name: 服务端与前端语法检查
+        run: |
+          set -e
+          for f in $(git ls-files 'server/**/*.js' 'scripts/*.mjs'); do node --check "$f"; done
+          for f in $(git ls-files 'web/js/**/*.js'); do node --input-type=module --check < "$f"; done
+
+      - name: 启动并自检（不依赖外网）
+        run: |
+          set -e
+          LUNARREAD_DATA="$RUNNER_TEMP/data" node server/main.js &
+          for i in $(seq 1 20); do
+            if curl -fsS localhost:7788/api/health > /dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          echo '--- health ---'
+          curl -fsS localhost:7788/api/health
+          echo '--- 初始化管理员 ---'
+          curl -fsS -c "$RUNNER_TEMP/c.txt" -X POST localhost:7788/api/auth/setup \
+            -H 'content-type: application/json' \
+            -d '{"username":"ci","password":"ci123456"}' > /dev/null
+          echo '--- 关键接口 ---'
+          curl -fsS -b "$RUNNER_TEMP/c.txt" localhost:7788/api/sources
+          curl -fsS -b "$RUNNER_TEMP/c.txt" localhost:7788/api/shelf
+          curl -fsS -b "$RUNNER_TEMP/c.txt" localhost:7788/api/subscriptions
+          curl -fsS -b "$RUNNER_TEMP/c.txt" localhost:7788/api/admin/overview
+          curl -fsS localhost:7788/api/site
+          echo '--- 首页 ---'
+          curl -fsS -o /dev/null -w 'home=%{http_code}\n' localhost:7788/

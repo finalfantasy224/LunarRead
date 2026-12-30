@@ -1,0 +1,13 @@
+services:
+  lunarread:
+    build: .
+    image: lunarread:latest
+    container_name: lunarread
+    restart: unless-stopped
+    ports:
+      - "7788:7788"
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
+      # - LUNARREAD_DEBUG=1

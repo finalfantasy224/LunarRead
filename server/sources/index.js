@@ -1,0 +1,377 @@
+import path from 'node:path';
+import { createFetcher, isPrivateHost, assertPublicUrl } from '../lib/fetch.js';
+import { sanitizeChapterHtml, extractMainText, textToHtml, readableLength } from '../lib/sanitize.js';
+import { makeBookId, uniqueBy, clampInt, normalizeTitle } from '../lib/util.js';
+import { getSourceRow, listSourceRows, upsertBuiltinSource } from '../lib/db.js';
+
+const BUILTIN_FILES = ['./gutenberg.js', './standardebooks.js', './ctext.js', './gushiwen.js'];
+
+/** 搜索/推荐结果的短时缓存：公版站很慢，重复搜索不该再等一次 */
+const RESULT_CACHE = new Map();
+const SEARCH_TTL_MS = 10 * 60 * 1000;
+const EXPLORE_TTL_MS = 5 * 60 * 1000;
+const CACHE_MAX = 300;
+
+function cacheGet(key) {
+  const hit = RESULT_CACHE.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expires) {
+    RESULT_CACHE.delete(key);
+    return null;
+  }
+  return hit.value;
+}
+
+function cacheSet(key, value, ttl) {
+  if (RESULT_CACHE.size >= CACHE_MAX) RESULT_CACHE.delete(RESULT_CACHE.keys().next().value);
+  RESULT_CACHE.set(key, { value, expires: Date.now() + ttl });
+}
+
+const builtinAdapters = new Map(); // id -> { meta, search, detail, chapter, explore }
+
+export async function initBuiltins() {
+  for (const file of BUILTIN_FILES) {
+    try {
+      const mod = await import(file);
+      if (!mod?.meta?.id) continue;
+      builtinAdapters.set(mod.meta.id, mod);
+      upsertBuiltinSource({
+        id: mod.meta.id,
+        name: mod.meta.name || mod.meta.id,
+        kind: 'builtin',
+        lang: mod.meta.lang || null,
+        // 有些内置源受目标站反爬限制（例如需要自备 API key），默认停用，由用户决定是否启用
+        enabled: mod.meta.enabledByDefault !== false,
+        spec: { note: mod.meta.note || '', capabilities: mod.meta.capabilities || [] },
+      });
+    } catch (error) {
+      console.warn(`[sources] 内置书源 ${file} 未加载：${error.message}`);
+    }
+  }
+  return [...builtinAdapters.keys()];
+}
+
+export function builtinIds() {
+  return [...builtinAdapters.keys()];
+}
+
+/** 为一次请求创建被抓取上下文（限速/超时/编码都在 lib/fetch.js 里） */
+export function createSourceCtx(sourceId, { limit = 12 } = {}) {
+  const log = (level, message) => {
+    if (level === 'error') console.error(`[source:${sourceId}]`, message);
+    else if (level === 'warn') console.warn(`[source:${sourceId}]`, message);
+    else if (process.env.LUNARREAD_DEBUG) console.log(`[source:${sourceId}]`, message);
+  };
+  const fetcher = createFetcher({ prefix: `source:${sourceId}`, log });
+  return {
+    ...fetcher,
+    limit,
+    log,
+    clean: (html, baseUrl) => sanitizeChapterHtml(html, baseUrl),
+    mainText: (html) => sanitizeChapterHtml(extractMainText(html)),
+    textToHtml,
+    readableLength,
+  };
+}
+
+/** 取某个书源行的适配器（内置 / legado / opds） */
+export async function adapterForRow(row) {
+  if (!row) return null;
+  if (row.builtin) return builtinAdapters.get(row.id) || null;
+  let spec = {};
+  try {
+    spec = JSON.parse(row.spec_json || '{}');
+  } catch {
+    spec = {};
+  }
+  if (row.kind === 'legado') {
+    const { createLegadoAdapter } = await import('./legado.js');
+    return createLegadoAdapter(spec);
+  }
+  if (row.kind === 'opds') {
+    const { createOpdsAdapter } = await import('./opds.js');
+    return createOpdsAdapter(spec);
+  }
+  return null;
+}
+
+export function normalizeCard(sourceRow, card) {
+  if (!card) return null;
+  const key = String(card.key ?? card.url ?? card.title ?? '').trim();
+  if (!key) return null;
+  const title = String(card.title || '').trim() || '未命名';
+  const format = ['epub', 'txt', 'stream'].includes(card.format) ? card.format : 'stream';
+  return {
+    id: makeBookId(sourceRow.id, key),
+    sourceId: sourceRow.id,
+    key,
+    title,
+    author: String(card.author || '').trim(),
+    cover: card.cover ? String(card.cover) : null,
+    format,
+    size: Number.isFinite(card.size) ? card.size : null,
+    summary: card.summary ? String(card.summary) : null,
+    url: card.url ? String(card.url) : null,
+    lang: card.lang ? String(card.lang) : sourceRow.lang || null,
+  };
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} 超时（${Math.round(ms / 1000)}s）`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** 单源的搜索结果缓存键：聚合搜索与流式搜索共用同一份缓存 */
+function searchCacheKey(row, q, limit) {
+  return `s|${row.id}|${q}|${limit}`;
+}
+
+/** 单源结果组的空壳（不含 items/error 的填充） */
+function groupBase(row) {
+  return { sourceId: row.id, sourceName: row.name, sourceKind: row.kind, items: [], error: null };
+}
+
+/**
+ * 单源搜索主体：调适配器取原始卡片 → 归一化去重 → 回写缓存。
+ * 这里不读缓存（调用方决定先推缓存还是直接跑网络），单源异常就地转成 group.error。
+ */
+async function searchOneSourceNetwork(row, { q, limit, timeoutMs }) {
+  const base = groupBase(row);
+  try {
+    const adapter = await adapterForRow(row);
+    if (!adapter?.search) return { ...base, error: '该书源不支持搜索' };
+    const ctx = createSourceCtx(row.id, { limit });
+    const raw = await withTimeout(Promise.resolve(adapter.search({ q, limit, ctx })), timeoutMs, row.name);
+    const items = uniqueBy(
+      (Array.isArray(raw) ? raw : []).map((card) => normalizeCard(row, card)).filter(Boolean),
+      (card) => `${normalizeTitle(card.title)}|${card.author}`,
+    ).slice(0, limit);
+    if (items.length > 0) cacheSet(searchCacheKey(row, q, limit), items, SEARCH_TTL_MS);
+    return { ...base, items };
+  } catch (error) {
+    return { ...base, error: String(error?.message || error) };
+  }
+}
+
+/** 单源搜索（先查缓存，未命中再跑网络） */
+async function searchOneSource(row, opts) {
+  const cached = cacheGet(searchCacheKey(row, opts.q, opts.limit));
+  if (cached) return { ...groupBase(row), items: cached, cached: true };
+  return searchOneSourceNetwork(row, opts);
+}
+
+/** 聚合搜索：并发跑各源，单源失败只影响该组 */
+export async function searchAll({ q, sources, limit = 12, timeoutMs = 25000 }) {
+  const started = Date.now();
+  const rows = sources.filter((row) => row.enabled);
+  const groups = await Promise.all(rows.map((row) => searchOneSource(row, { q, limit, timeoutMs })));
+  groups.sort((a, b) => b.items.length - a.items.length || a.sourceName.localeCompare(b.sourceName, 'zh'));
+  return { query: q, tookMs: Date.now() - started, groups };
+}
+
+/**
+ * 流式聚合搜索：每个源一完成就立刻 onGroup 推出去，不等最慢的源。
+ * 命中缓存的源在网络请求开始前就先推完，让「搜过的词」几乎瞬时出结果。
+ */
+export async function searchStream({ q, sources, limit = 12, timeoutMs = 25000, onGroup, onStart }) {
+  const started = Date.now();
+  const rows = sources.filter((row) => row.enabled);
+  // onGroup 由调用方提供（SSE 写事件）；它自己出错不能把整个搜索带崩
+  const emit = async (group) => {
+    if (typeof onGroup !== 'function') return;
+    try {
+      await onGroup(group);
+    } catch {
+      /* 推送失败（客户端已断开等）不影响其它源 */
+    }
+  };
+  try {
+    onStart?.();
+  } catch {
+    /* 开始事件失败同样不影响搜索 */
+  }
+
+  // 第一阶段：缓存命中的源同步推完，然后才发起网络请求
+  const pending = [];
+  for (const row of rows) {
+    const cached = cacheGet(searchCacheKey(row, q, limit));
+    if (!cached) {
+      pending.push(row);
+      continue;
+    }
+    await emit({ ...groupBase(row), items: cached, cached: true });
+  }
+
+  // 第二阶段：其余源并发跑，谁先回来先推谁
+  await Promise.all(
+    pending.map(async (row) => {
+      const group = await searchOneSourceNetwork(row, { q, limit, timeoutMs });
+      await emit(group);
+    }),
+  );
+
+  return { query: q, tookMs: Date.now() - started, sources: rows.length };
+}
+
+export async function exploreAll({ sources, limit = 12, timeoutMs = 25000 }) {
+  const rows = sources.filter((row) => row.enabled);
+  const groups = await Promise.all(
+    rows.map(async (row) => {
+      const base = { sourceId: row.id, sourceName: row.name, sourceKind: row.kind, items: [], error: null };
+      const cacheKey = `e|${row.id}|${limit}`;
+      const cached = cacheGet(cacheKey);
+      if (cached) return { ...base, items: cached, cached: true };
+      try {
+        const adapter = await adapterForRow(row);
+        if (!adapter?.explore) return { ...base, error: '该书源没有推荐内容' };
+        const ctx = createSourceCtx(row.id, { limit });
+        const raw = await withTimeout(Promise.resolve(adapter.explore({ limit, ctx })), timeoutMs, row.name);
+        const items = uniqueBy(
+          (Array.isArray(raw) ? raw : []).map((card) => normalizeCard(row, card)).filter(Boolean),
+          (card) => card.key,
+        ).slice(0, limit);
+        if (items.length > 0) cacheSet(cacheKey, items, EXPLORE_TTL_MS);
+        return { ...base, items };
+      } catch (error) {
+        return { ...base, error: String(error?.message || error) };
+      }
+    }),
+  );
+  return { groups: groups.filter((group) => group.items.length > 0) };
+}
+
+/** 书籍详情：源上取元数据 + 目录，统一成前端 Book */
+export async function fetchBookDetail({ sourceRow, key, timeoutMs = 25000 }) {
+  const adapter = await adapterForRow(sourceRow);
+  if (!adapter?.detail) throw Object.assign(new Error('该书源不支持详情'), { status: 400 });
+  const ctx = createSourceCtx(sourceRow.id, { limit: 5000 });
+  const detail = await withTimeout(Promise.resolve(adapter.detail({ key, ctx })), timeoutMs, sourceRow.name);
+  if (!detail) throw Object.assign(new Error('书源没有返回书籍信息'), { status: 502 });
+
+  const format = ['epub', 'txt'].includes(detail.format) ? detail.format : 'stream';
+  const chapters = (detail.chapters || []).map((chapter, index) => ({
+    index,
+    title: String(chapter.title || `第 ${index + 1} 章`).trim(),
+    key: String(chapter.key ?? chapter.url ?? index),
+  }));
+
+  // 整本文件书源：给一个单章占位，前端按文件自行分章
+  if (format !== 'stream' && chapters.length === 0) {
+    chapters.push({ index: 0, title: '全文', key: 'file' });
+  }
+
+  const fileUrl = detail.downloads?.find((d) => /epub|plain|text/.test(d.mime || '') || /\.(epub|txt)$/i.test(d.url || ''))?.url
+    || detail.url
+    || null;
+
+  return {
+    sourceId: sourceRow.id,
+    sourceName: sourceRow.name,
+    key,
+    downloads: detail.downloads || [],
+    title: String(detail.title || '未命名').trim(),
+    author: String(detail.author || '').trim(),
+    cover: detail.cover || null,
+    summary: detail.summary || null,
+    lang: detail.lang || sourceRow.lang || null,
+    format,
+    mode: format === 'stream' ? 'stream' : 'file',
+    url: detail.url || null,
+    totalChapters: chapters.length,
+    chapters,
+    fileUrl: format === 'stream' ? null : fileUrl,
+    downloads: detail.downloads || [],
+  };
+}
+
+/** 抓一章正文（stream 源）：返回净化后的 html */
+export async function fetchChapter({ sourceRow, book, chapter, timeoutMs = 25000 }) {
+  const adapter = await adapterForRow(sourceRow);
+  if (!adapter?.chapter) throw Object.assign(new Error('该书源不支持分章阅读'), { status: 400 });
+  const ctx = createSourceCtx(sourceRow.id, { limit: 1 });
+  const result = await withTimeout(
+    Promise.resolve(adapter.chapter({ key: book.key, chapterKey: chapter.key, index: chapter.index, ctx })),
+    timeoutMs,
+    sourceRow.name,
+  );
+  const html = typeof result === 'string' ? result : result?.html;
+  // 中文书源里五言绝句只有 20~30 字，门槛按语种放宽（空页/验证页仍会被拦下）
+  const minChars = sourceRow.lang === 'zh' ? 8 : 40;
+  if (!html || readableLength(html) < minChars) {
+    throw Object.assign(new Error('这一章没有抓到正文（可能被反爬或页面改版）'), { status: 502, code: 'SOURCE_FAILED' });
+  }
+  const baseUrl = book.url || null;
+  return {
+    title: String((typeof result === 'object' && result?.title) || chapter.title || '').trim(),
+    html: sanitizeChapterHtml(html, baseUrl || undefined),
+  };
+}
+
+/** 下载整本文件（epub/txt）到 data/books，返回 {buffer, mime, ext} */
+export async function downloadBookFile({ url, timeoutMs = 150000 }) {
+  if (!url) throw Object.assign(new Error('该书没有可下载的文件地址'), { status: 400 });
+  assertPublicUrl(url);
+  const fetcher = createFetcher({ prefix: 'download' });
+  const response = await fetcher.fetch(url, { as: 'bytes', timeoutMs, maxBytes: 60 * 1024 * 1024 });
+  if (!response.ok) throw Object.assign(new Error(`下载失败（HTTP ${response.status}）`), { status: 502, code: 'SOURCE_FAILED' });
+  const bytes = response.bytes;
+  const isEpub = bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+  const ext = isEpub ? 'epub' : 'txt';
+  return { buffer: bytes, ext, mime: isEpub ? 'application/epub+zip' : 'text/plain; charset=utf-8' };
+}
+
+/** 图片代理（封面），带磁盘缓存 */
+export async function proxyImage(rawUrl, cacheDir) {
+  const url = assertPublicUrl(rawUrl);
+  const cached = path.join(cacheDir, `${Buffer.from(url.href).toString('base64url')}.bin`);
+  const fs = await import('node:fs');
+  const meta = cached + '.json';
+  if (fs.existsSync(cached) && fs.existsSync(meta)) {
+    try {
+      const info = JSON.parse(fs.readFileSync(meta, 'utf8'));
+      return { ...info, buffer: fs.readFileSync(cached), cached: true };
+    } catch {
+      /* 缓存损坏，重新抓 */
+    }
+  }
+  const fetcher = createFetcher({ prefix: 'image' });
+  const response = await fetcher.fetch(url.href, { as: 'bytes', timeoutMs: 15000, maxBytes: 8 * 1024 * 1024, headers: { accept: 'image/*' } });
+  if (!response.ok) throw Object.assign(new Error(`图片抓取失败（HTTP ${response.status}）`), { status: 502 });
+  const type = response.contentType || '';
+  if (!/^image\//.test(type)) throw Object.assign(new Error('目标不是图片'), { status: 502 });
+  fs.writeFileSync(cached, response.bytes);
+  fs.writeFileSync(meta, JSON.stringify({ type, at: Date.now() }));
+  return { type, buffer: response.bytes, cached: false };
+}
+
+/** 本地导入书籍的虚拟书源行 */
+export const LOCAL_SOURCE_ROW = {
+  id: 'local',
+  owner_id: null,
+  builtin: 1,
+  kind: 'local',
+  name: '本地导入',
+  spec_json: '{}',
+  enabled: 1,
+  lang: null,
+};
+
+export function selectSourceRows(user, selector) {
+  const rows = listSourceRows(user?.id || 0);
+  if (!selector || selector === 'all') return rows;
+  const wanted = new Set(String(selector).split(',').map((item) => item.trim()).filter(Boolean));
+  return rows.filter((row) => wanted.has(row.id));
+}
+
+export function sourceRowFor(user, sourceId) {
+  const row = getSourceRow(sourceId);
+  if (!row) return null;
+  if (row.builtin) return row;
+  if (row.owner_id !== user?.id) return null;
+  return row;
+}
+
+export { isPrivateHost, clampInt };

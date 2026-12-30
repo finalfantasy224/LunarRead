@@ -1,0 +1,98 @@
+/* ==========================================================================
+   月读 LunarRead · 管理后台（web/js/views/admin.js 专用）
+   只在进入 #/admin 时由 admin.js 注入，普通读者不会下载这个文件。
+   复用 app.css 的变量与 .btn/.input/.card/.panel/.badge 设计语言，不覆盖全局。
+   目录：1 公告横幅  2 Tab  3 站点表单  4 用户列表  5 备份与危险区  6 响应式
+   ========================================================================== */
+
+/* ---------- 1. 公告横幅 ---------- */
+.announce-bar {
+  margin-bottom: 16px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+.announce-inner { display: flex; align-items: flex-start; gap: 8px; padding: 10px 8px 10px 14px; }
+.announce-ico { display: grid; place-items: center; flex: 0 0 auto; padding-top: 2px; color: var(--accent); }
+.announce-text { flex: 1; min-width: 0; font-size: 13px; line-height: 1.6; color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.announce-close { width: 32px; height: 32px; flex: 0 0 auto; }
+/* 沉浸式阅读里不叠横幅，避免盖住正文 */
+body[data-immersive] .announce-bar { display: none; }
+/* 登录页是全屏居中的 auth-wrap，横幅会把布局顶出视口，只在登录后的页面显示 */
+body[data-guest] .announce-bar { display: none; }
+
+/* 站点名可能很长：侧栏品牌名截断，不撑破 220px 的侧栏 */
+.brand-name { max-width: 168px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- 2. Tab ---------- */
+.admin-tabs { display: flex; margin: 2px 0 18px; }
+.admin-tabs .tabs { width: 100%; }
+.admin-tabs .tab { flex: 1 1 auto; min-height: 44px; padding: 0 10px; font-size: 13px; white-space: nowrap; }
+.admin-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.admin-pane { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.admin-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.admin-panel .panel-body { gap: 14px; }
+.admin-form-row { flex-wrap: nowrap; align-items: flex-start; }
+.admin-form-row .form-label { padding-top: 10px; }
+.admin-textarea {
+  min-height: 96px; padding: 10px 12px;
+  font-family: var(--sans); font-size: 14px; line-height: 1.6;
+  resize: vertical;
+}
+.admin-num { width: 110px; flex: 0 0 auto; }
+.admin-form-row .hint { flex: 1 1 160px; min-width: 0; }
+.admin-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.admin-act { min-height: 44px; }
+a.admin-act { text-decoration: none; }
+/* 后台所有按钮统一到 44px 触控高度（移动端要求） */
+.admin-body .btn { min-height: 44px; }
+
+/* key-value 列表：数据目录这类长路径允许换行，避免 375px 溢出 */
+.admin-body .kv { align-items: baseline; }
+.admin-body .kv-key { flex: 0 0 auto; }
+.admin-body .kv-val { flex: 1 1 auto; min-width: 0; text-align: right; word-break: break-all; }
+
+/* ---------- 3. 用户列表 ---------- */
+.user-list { display: flex; flex-direction: column; gap: 10px; }
+.user-row {
+  display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap;
+  min-width: 0; padding: 14px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  transition: border-color .15s;
+}
+.user-row:hover { border-color: var(--accent); }
+.user-main { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.user-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.user-name { font-family: var(--serif); font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.user-meta { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.user-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; width: 100%; }
+.user-acts .btn { flex: 1 1 auto; justify-content: center; }
+.badge-admin { background: var(--accent-soft); color: var(--accent); }
+
+/* ---------- 4. 危险区 ---------- */
+.danger-zone {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 18px;
+  background: var(--card);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+}
+.danger-zone .panel-title { color: var(--danger); }
+.danger-zone .admin-actions .input { flex: 1 1 180px; min-width: 0; }
+
+/* ---------- 5. 响应式（375px 不横向滚动，按钮 ≥44px） ---------- */
+@media (max-width: 719.98px) {
+  .admin-tabs .tab { font-size: 12px; padding: 0 6px; }
+  .admin-form-row { flex-wrap: wrap; }
+  .admin-form-row .form-label { width: 100%; padding-top: 0; }
+  .admin-form-row .input { flex: 1 1 100%; }
+  .admin-num { width: 100%; }
+  .admin-form-row .hint { flex: 1 1 100%; }
+  .admin-body .kv { flex-wrap: wrap; }
+  .admin-body .kv-val { text-align: left; flex: 1 1 100%; }
+  .user-row { padding: 12px; gap: 10px; }
+  .user-acts .btn { flex: 1 1 45%; }
+  .danger-zone .admin-actions { flex-direction: column; align-items: stretch; }
+  .danger-zone .admin-actions .btn { width: 100%; }
+}
