@@ -121,6 +121,13 @@ addColumnIfMissing('books', 'in_shelf', 'INTEGER NOT NULL DEFAULT 1');
 addColumnIfMissing('books', 'pinned', 'INTEGER NOT NULL DEFAULT 0');
 addColumnIfMissing('books', 'downloads_json', 'TEXT DEFAULT NULL');
 addColumnIfMissing('sources', 'subscription_id', 'TEXT DEFAULT NULL');
+// 书源健康度：最近一次搜索的耗时/成败，用于「哪本书源最慢/最不稳」
+addColumnIfMissing('sources', 'last_ms', 'INTEGER DEFAULT NULL');
+addColumnIfMissing('sources', 'last_ok_at', 'TEXT DEFAULT NULL');
+addColumnIfMissing('sources', 'last_error_at', 'TEXT DEFAULT NULL');
+addColumnIfMissing('sources', 'last_error', 'TEXT DEFAULT NULL');
+addColumnIfMissing('sources', 'ok_count', 'INTEGER NOT NULL DEFAULT 0');
+addColumnIfMissing('sources', 'fail_count', 'INTEGER NOT NULL DEFAULT 0');
 
 /* ---------------- settings ---------------- */
 
@@ -328,6 +335,61 @@ export function updateSourceRow(id, patch) {
 
 export function deleteSourceRow(id) {
   db.prepare('DELETE FROM sources WHERE id = ? AND builtin = 0').run(String(id));
+}
+
+/** 记录一次书源搜索的表现（成功/失败都要记，失败原因留最近一条） */
+export function recordSourceStat(id, { ok, ms, error = null }) {
+  const now = nowIso();
+  if (ok) {
+    db.prepare(
+      `UPDATE sources SET last_ms = ?, last_ok_at = ?, last_error = NULL,
+         ok_count = ok_count + 1 WHERE id = ?`,
+    ).run(Math.max(0, Math.round(Number(ms) || 0)), now, String(id));
+  } else {
+    db.prepare(
+      `UPDATE sources SET last_ms = ?, last_error_at = ?, last_error = ?,
+         fail_count = fail_count + 1 WHERE id = ?`,
+    ).run(Math.max(0, Math.round(Number(ms) || 0)), now, String(error || '').slice(0, 200), String(id));
+  }
+}
+
+/** 章节缓存按天清理（0 表示不清理），返回删除行数 */
+export function pruneChapterCache(days) {
+  const keep = Number(days);
+  if (!Number.isFinite(keep) || keep <= 0) return 0;
+  const cutoff = new Date(Date.now() - keep * 86400 * 1000).toISOString();
+  const removed = db.prepare('DELETE FROM chapter_cache WHERE fetched_at < ?').run(cutoff);
+  // 顺手清掉指向已不存在书籍的缓存（删书时的兜底）
+  db.prepare(
+    'DELETE FROM chapter_cache WHERE book_id NOT IN (SELECT id FROM books)',
+  ).run();
+  return removed.changes || 0;
+}
+
+/** 缓存目录里没有任何书引用的文件（例如导入后又被删掉的残留） */
+export function pruneOrphanBookFiles(booksDir) {
+  let removed = 0;
+  try {
+    const known = new Set(
+      db
+        .prepare('SELECT file_path FROM books WHERE file_path IS NOT NULL')
+        .all()
+        .map((row) => String(row.file_path).split('/').pop()),
+    );
+    for (const name of fs.readdirSync(booksDir)) {
+      if (name.endsWith('.part')) {
+        fs.rmSync(`${booksDir}/${name}`, { force: true });
+        removed += 1;
+        continue;
+      }
+      if (known.has(name)) continue;
+      fs.rmSync(`${booksDir}/${name}`, { force: true });
+      removed += 1;
+    }
+  } catch {
+    /* 目录不存在等情况忽略 */
+  }
+  return removed;
 }
 
 /* ---------------- 订阅 ---------------- */

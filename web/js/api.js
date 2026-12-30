@@ -241,7 +241,9 @@ export const removeShelf = (bookId) => del(`/api/shelf/${encodeURIComponent(book
 export const patchShelf = (bookId, changes) => patch(`/api/shelf/${encodeURIComponent(bookId)}`, changes);
 export const saveProgress = (payload, options) => post('/api/progress', payload, options);
 export const getProgress = (bookId) => get(`/api/progress/${encodeURIComponent(bookId)}`);
-export const getPrefs = (options) => get('/api/prefs', options);
+// 后端返回 {prefs:{...}}，这里直接给调用方 prefs 本体
+export const getPrefs = (options) =>
+  get('/api/prefs', options).then((data) => (data && data.prefs) || {});
 export const savePrefs = (prefs) => put('/api/prefs', prefs, { silent: true });
 
 /* ==================== 3.6 杂项 ==================== */

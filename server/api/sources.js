@@ -31,6 +31,23 @@ function describe(row) {
     note,
     // 由订阅导入的源带上订阅 id，前端据此打「订阅」徽章
     subscriptionId: row.subscription_id || null,
+    // 健康度：最近耗时、成功率、最近失败原因（前端书源页据此标「慢 / 不稳」）
+    health: describeHealth(row),
+  };
+}
+
+function describeHealth(row) {
+  const okCount = Number(row.ok_count) || 0;
+  const failCount = Number(row.fail_count) || 0;
+  const total = okCount + failCount;
+  return {
+    lastMs: Number.isFinite(row.last_ms) ? row.last_ms : null,
+    okCount,
+    failCount,
+    successRate: total > 0 ? okCount / total : null,
+    lastOkAt: row.last_ok_at || null,
+    lastErrorAt: row.last_error_at || null,
+    lastError: row.last_error || null,
   };
 }
 

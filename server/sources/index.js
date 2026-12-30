@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createFetcher, isPrivateHost, assertPublicUrl } from '../lib/fetch.js';
 import { sanitizeChapterHtml, extractMainText, textToHtml, readableLength } from '../lib/sanitize.js';
 import { makeBookId, uniqueBy, clampInt, normalizeTitle } from '../lib/util.js';
-import { getSetting, getSourceRow, listSourceRows, upsertBuiltinSource } from '../lib/db.js';
+import { getSetting, getSourceRow, listSourceRows, recordSourceStat, upsertBuiltinSource } from '../lib/db.js';
 
 const BUILTIN_FILES = ['./gutenberg.js', './standardebooks.js', './ctext.js', './gushiwen.js'];
 
@@ -159,6 +159,7 @@ function groupBase(row) {
  */
 async function searchOneSourceNetwork(row, { q, limit, timeoutMs }) {
   const base = groupBase(row);
+  const startedAt = Date.now();
   try {
     const adapter = await adapterForRow(row);
     if (!adapter?.search) return { ...base, error: '该书源不支持搜索' };
@@ -168,9 +169,21 @@ async function searchOneSourceNetwork(row, { q, limit, timeoutMs }) {
       (Array.isArray(raw) ? raw : []).map((card) => normalizeCard(row, card)).filter(Boolean),
       (card) => `${normalizeTitle(card.title)}|${card.author}`,
     ).slice(0, limit);
+    recordSourceStatSafe(row.id, { ok: true, ms: Date.now() - startedAt });
     return { ...base, items };
   } catch (error) {
-    return { ...base, error: String(error?.message || error) };
+    const message = String(error?.message || error);
+    recordSourceStatSafe(row.id, { ok: false, ms: Date.now() - startedAt, error: message });
+    return { ...base, error: message };
+  }
+}
+
+/** 统计写库不该影响搜索本身 */
+function recordSourceStatSafe(sourceId, stat) {
+  try {
+    recordSourceStat(sourceId, stat);
+  } catch {
+    /* 忽略统计失败 */
   }
 }
 

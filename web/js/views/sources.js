@@ -278,6 +278,28 @@ function subscriptionRow(item, { onChanged }) {
     h('div', { class: 'sub-actions' }, updateBtn, autoSwitch, delBtn));
 }
 /* ==================== 书源行 ==================== */
+/** 健康度：最近耗时 + 成功率，慢/不稳的源单独标记 */
+function healthChip(health) {
+  if (!health || (health.okCount === 0 && health.failCount === 0)) return null;
+  const total = health.okCount + health.failCount;
+  const rate = health.successRate == null ? null : Math.round(health.successRate * 100);
+  const ms = Number(health.lastMs);
+  const slow = Number.isFinite(ms) && ms > 5000;
+  const flaky = rate != null && total >= 3 && rate < 70;
+  const parts = [];
+  if (Number.isFinite(ms)) parts.push(ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`);
+  if (rate != null) parts.push(`成功率 ${rate}%`);
+  return h('div', {
+    class: `src-health${slow ? ' is-slow' : ''}${flaky ? ' is-flaky' : ''}`,
+    title: health.lastError ? `最近错误：${health.lastError}` : '最近一次搜索结果',
+  },
+    h('span', { class: 'src-health-text', text: `最近 ${parts.join(' · ') || '无数据'}` }),
+    slow ? h('span', { class: 'badge badge-warn', text: '慢' }) : null,
+    flaky ? h('span', { class: 'badge badge-danger', text: '不稳' }) : null,
+    health.lastError ? h('span', { class: 'src-health-err', text: health.lastError }) : null,
+  );
+}
+
 function sourceRow(source, { onChanged }) {
   const result = h('div', { class: 'src-result' });
   const enabledSwitch = switchEl({
@@ -349,6 +371,7 @@ function sourceRow(source, { onChanged }) {
       ),
       h('div', { class: 'src-meta', text: meta.join(' · ') || '暂无说明' }),
       h('div', { class: 'src-note', text: source.note || '' }),
+      healthChip(source.health),
       result,
     ),
     h('div', { class: 'src-actions' }, enabledSwitch, testBtn, rawBtn, delBtn),

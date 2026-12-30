@@ -19,7 +19,7 @@ import { clampInt, randomId } from '../lib/util.js';
 import { listSourceRows } from '../lib/db.js';
 import { resolveRecord } from './books.js';
 
-const PREF_KEYS = ['theme', 'fontSize', 'lineHeight', 'fontFamily', 'pageWidth', 'paragraphSpacing', 'uiTheme', 'lastRead'];
+const PREF_KEYS = ['theme', 'fontSize', 'lineHeight', 'fontFamily', 'pageWidth', 'paragraphSpacing', 'uiTheme', 'appTheme', 'lastRead', 'searchHistory'];
 
 function shelfItem(row, sourceIds = null) {
   const total = row.total_chapters || 0;

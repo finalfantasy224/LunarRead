@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRouter, HttpError, sendError } from './lib/router.js';
-import { getSetting, setSetting, paths } from './lib/db.js';
+import { pruneChapterCache, pruneOrphanBookFiles, paths } from './lib/db.js';
+import { readSite, writeSite } from './lib/site.js';
 import { register as registerAuth } from './api/auth.js';
 import { registerSourceRoutes } from './api/sources.js';
 import { registerBookRoutes } from './api/books.js';
@@ -101,7 +102,8 @@ async function main() {
     /* 老版本 Node 忽略 */
   }
 
-  if (getSetting('allowRegistration', null) === null) setSetting('allowRegistration', true);
+  // 首次启动把站点设置写入默认值（旧库升级时也走这里补齐新字段）
+  writeSite(readSite());
 
   const router = createRouter();
   registerAuth(router);
@@ -127,6 +129,23 @@ async function main() {
   } catch (error) {
     console.warn('[subscriptions] 定时任务未启动：', error.message);
   }
+
+  // 日常维护：章节缓存按天清理、清掉没有书引用的残留文件（启动时跑一次，之后每 6 小时）
+  function runMaintenance() {
+    try {
+      const site = readSite();
+      const chapters = pruneChapterCache(site.chapterCacheDays);
+      const files = pruneOrphanBookFiles(paths.books);
+      if (chapters > 0 || files > 0) {
+        console.log(`[maintenance] 清理章节缓存 ${chapters} 条、残留文件 ${files} 个`);
+      }
+    } catch (error) {
+      console.warn('[maintenance] 清理失败：', error.message);
+    }
+  }
+  runMaintenance();
+  const maintenanceTimer = setInterval(runMaintenance, 6 * 3600 * 1000);
+  maintenanceTimer.unref();
 
   const server = http.createServer(async (req, res) => {
     const started = Date.now();

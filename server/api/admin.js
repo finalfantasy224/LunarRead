@@ -5,25 +5,17 @@ import {
   createUser,
   findUserById,
   findUserByName,
-  getSetting,
   listShelf,
   listSourceRows,
   listSubscriptions,
   insertUserSource,
   insertSubscription,
   paths,
-  setSetting,
   statsSnapshot,
 } from '../lib/db.js';
 import { badRequest, conflict, forbidden, notFound, sendOk } from '../lib/router.js';
+import { publicSite, readSite, writeSite } from '../lib/site.js';
 import { randomId } from '../lib/util.js';
-
-export const SITE_KEYS = {
-  siteName: 'siteName',
-  announcement: 'announcement',
-  allowRegistration: 'allowRegistration',
-  searchCacheTtl: 'searchCacheTtlHours',
-};
 
 function requireAdmin(user) {
   if (!user || user.role !== 'admin') throw forbidden('只有管理员可以访问后台');
@@ -31,12 +23,7 @@ function requireAdmin(user) {
 }
 
 function siteConfig() {
-  return {
-    siteName: String(getSetting(SITE_KEYS.siteName, '月读 LunarRead')),
-    announcement: String(getSetting(SITE_KEYS.announcement, '')),
-    allowRegistration: Boolean(getSetting(SITE_KEYS.allowRegistration, true)),
-    searchCacheTtlHours: Number(getSetting(SITE_KEYS.searchCacheTtl, 10)),
-  };
+  return readSite();
 }
 
 function userRow(user) {
@@ -126,21 +113,7 @@ export function registerAdminRoutes(router) {
 
   router.put('/api/admin/site', async ({ body, res, user }) => {
     requireAdmin(user);
-    if (body && Object.hasOwn(body, 'siteName')) {
-      const name = String(body.siteName || '').trim().slice(0, 40);
-      setSetting(SITE_KEYS.siteName, name || '月读 LunarRead');
-    }
-    if (body && Object.hasOwn(body, 'announcement')) {
-      setSetting(SITE_KEYS.announcement, String(body.announcement || '').slice(0, 500));
-    }
-    if (body && Object.hasOwn(body, 'allowRegistration')) {
-      setSetting(SITE_KEYS.allowRegistration, Boolean(body.allowRegistration));
-    }
-    if (body && Object.hasOwn(body, 'searchCacheTtlHours')) {
-      const hours = Math.min(168, Math.max(0, Number(body.searchCacheTtlHours) || 0));
-      setSetting(SITE_KEYS.searchCacheTtl, hours);
-    }
-    sendOk(res, { site: siteConfig() });
+    sendOk(res, { site: writeSite(body || {}) });
   });
 
   router.get('/api/admin/users', async ({ res, user }) => {
@@ -302,20 +275,6 @@ export function registerAdminRoutes(router) {
     }
     sendOk(res, { cleared: true });
   });
-
-  // 供前端启动时读取站点名与公告（公开）
-  router.get(
-    '/api/site',
-    async ({ res }) => {
-      const config = siteConfig();
-      sendOk(res, {
-        siteName: config.siteName,
-        announcement: config.announcement,
-        allowRegistration: config.allowRegistration,
-      });
-    },
-    { public: true },
-  );
 
   // 断开某个用户的全部会话（管理员踢人）
   router.post('/api/admin/users/:id/logout', async ({ params, res, user }) => {

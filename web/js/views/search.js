@@ -55,13 +55,49 @@ function writeHistory(list) {
   try { localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, HISTORY_MAX))); } catch { /* 存不了不影响搜索 */ }
 }
 
-const clearHistory = () => { try { localStorage.removeItem(HISTORY_KEY); } catch { /* 忽略 */ } };
+// 历史跟着账号走：本地先写，再尽力同步到服务端 prefs（跨设备可见）
+let historySyncTimer = 0;
+function syncHistoryRemote(list) {
+  clearTimeout(historySyncTimer);
+  historySyncTimer = setTimeout(() => {
+    api.savePrefs({ searchHistory: list.slice(0, HISTORY_MAX) }).catch(() => {});
+  }, 800);
+}
+
+const clearHistory = () => {
+  try { localStorage.removeItem(HISTORY_KEY); } catch { /* 忽略 */ }
+  syncHistoryRemote([]);
+};
 
 // 最新在前、同词去重、空关键词不记
 function pushHistory(q) {
   const text = String(q || '').trim();
   if (!text) return;
-  writeHistory([{ q: text, at: Date.now() }, ...readHistory().filter((row) => row.q !== text)]);
+  const list = [{ q: text, at: Date.now() }, ...readHistory().filter((row) => row.q !== text)];
+  writeHistory(list);
+  syncHistoryRemote(list);
+}
+
+/** 启动时把服务端的搜索历史并进本地（服务端更新的优先） */
+async function loadHistoryRemote() {
+  try {
+    const prefs = await api.getPrefs({ silent: true });
+    const remote = Array.isArray(prefs?.searchHistory) ? prefs.searchHistory : [];
+    if (!remote.length) return;
+    const merged = [...remote, ...readHistory()]
+      .filter((row) => row && typeof row.q === 'string' && row.q.trim())
+      .map((row) => ({ q: row.q.trim(), at: Number(row.at) || 0 }))
+      .sort((a, b) => b.at - a.at);
+    const deduped = [];
+    for (const row of merged) {
+      if (deduped.some((item) => item.q === row.q)) continue;
+      deduped.push(row);
+      if (deduped.length >= HISTORY_MAX) break;
+    }
+    writeHistory(deduped);
+  } catch {
+    /* 后端不可用就只用本地历史 */
+  }
 }
 
 /* ==================== 搜索框 + 历史浮层 ==================== */
@@ -170,6 +206,8 @@ const NO_QUERY_EMPTY = {
 
 export async function renderSearch({ view, query }) {
   ensureStyles();
+  // 后台加载账号里的搜索历史（跨设备），失败就只用本地
+  void loadHistoryRemote();
   const q = String(query.q || '').trim();
   let selected = parseSourceParam(query.s);
 

@@ -55,3 +55,16 @@
   .sub-head-actions .btn { flex: 1; justify-content: center; }
   .sub-toolbar .btn, .import-actions .btn { min-height: 44px; }
 }
+
+/* 书源健康度：最近耗时 / 成功率 / 最近错误 */
+.src-health {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 6px; font-size: 12px; color: var(--muted);
+}
+.src-health.is-slow .src-health-text { color: #e0a458; }
+.src-health.is-flaky .src-health-text { color: var(--danger, #e2777a); }
+.src-health-err {
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--danger, #e2777a); opacity: .85;
+}
+.badge-warn { color: #e0a458; border-color: rgba(224, 164, 88, .45); }

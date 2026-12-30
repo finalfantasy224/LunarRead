@@ -57,6 +57,11 @@ function siteTab(model) {
     value: String(Number(site.searchCacheTtlHours) || 0), 'aria-label': '搜索缓存时长（小时）',
   });
 
+  const cacheDaysInput = h('input', {
+    class: 'input admin-num', type: 'number', min: '0', max: '365', step: '1',
+    value: String(Number(site.chapterCacheDays ?? 14)), 'aria-label': '章节缓存保留天数',
+  });
+
   let allowRegistration = !!site.allowRegistration;
   const regSwitch = switchEl({ checked: allowRegistration, label: '开放注册', onChange: (next) => { allowRegistration = next; } });
 
@@ -70,12 +75,14 @@ function siteTab(model) {
     }
     const searchCacheTtlHours = Math.max(0, Math.min(168, Math.round(Number(ttlInput.value) || 0)));
     ttlInput.value = String(searchCacheTtlHours);
+    const chapterCacheDays = Math.max(0, Math.min(365, Math.round(Number(cacheDaysInput.value) || 0)));
+    cacheDaysInput.value = String(chapterCacheDays);
     const announcement = annInput.value.trim().slice(0, 500);
     saveBtn.disabled = true;
     saveBtn.replaceChildren(icon('check', 16), '保存中…');
     try {
-      const data = await api.put('/api/admin/site', { siteName, announcement, allowRegistration, searchCacheTtlHours }, { silent: true });
-      model.site = data?.site || { siteName, announcement, allowRegistration, searchCacheTtlHours };
+      const data = await api.put('/api/admin/site', { siteName, announcement, allowRegistration, searchCacheTtlHours, chapterCacheDays }, { silent: true });
+      model.site = data?.site || { siteName, announcement, allowRegistration, searchCacheTtlHours, chapterCacheDays };
       // 侧栏品牌名 / document.title / 公告横幅都读 state.site，这里就地刷新外壳
       applySite(model.site);
       toast('站点设置已保存', { type: 'ok' });
@@ -94,6 +101,7 @@ function siteTab(model) {
       h('span', { class: 'hint', text: '读者可在页面上关闭；公告内容改动后会重新出现。' })),
     formRow('开放注册', regSwitch, '关闭后只有已存在的账号可以登录。'),
     formRow('搜索缓存', ttlInput, '小时，0 表示不缓存；最多 168 小时。'),
+    formRow('章节缓存', cacheDaysInput, '天，过期章节会被清理；0 表示不清理。每 6 小时检查一次。'),
     h('div', { class: 'form-actions' }, saveBtn),
   ]);
 }

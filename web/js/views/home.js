@@ -80,8 +80,9 @@ export async function renderHome({ view }) {
       h('p', { class: 'page-sub', text: '在书源里，找一本今晚想读的书' }),
     ),
     searchBar(),
-    exploreWrap,
+    // 最近在读放前面：老用户进来第一眼就能继续
     recentWrap,
+    exploreWrap,
   );
 
   const loadExplore = async () => {
