@@ -558,3 +558,54 @@
   .lr-reader *,
   .lr-reader *::before { animation: none !important; transition: none !important; }
 }
+
+/* ==================== 朗读 ==================== */
+.lr-tts-btn.is-on { color: var(--lr-accent, #e8b06a); }
+
+.lr-ttsbar {
+  position: absolute;
+  left: 50%; bottom: 84px; transform: translateX(-50%);
+  z-index: 6;
+  display: flex; align-items: center; gap: 10px;
+  max-width: min(560px, calc(100% - 24px));
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: var(--lr-panel-bg, rgba(20, 20, 24, .92));
+  border: 1px solid var(--lr-line, rgba(255, 255, 255, .12));
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .3);
+  backdrop-filter: blur(8px);
+  color: var(--lr-fg);
+  font-size: 13px;
+}
+.lr-ttsbar[hidden] { display: none; }
+.lr-tts-play { min-width: 56px; font-weight: 600; }
+.lr-tts-close { margin-left: auto; }
+.lr-tts-rate { width: 112px; accent-color: var(--lr-accent, #e8b06a); }
+.lr-tts-label { white-space: nowrap; color: var(--lr-muted); font-size: 12px; }
+.lr-tts-voice {
+  max-width: 168px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--lr-line, rgba(255, 255, 255, .16));
+  background: transparent; color: inherit; font-size: 12px;
+}
+.lr-tts-voice option { color: #1b1b1f; }
+
+/* 正在朗读的句子（CSS Custom Highlight API） */
+::highlight(lr-tts) {
+  background-color: rgba(232, 176, 106, .28);
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(232, 176, 106, .7);
+  text-underline-offset: 3px;
+}
+
+@media (max-width: 720px) {
+  .lr-ttsbar {
+    left: 12px; right: 12px; bottom: 78px; transform: none;
+    max-width: none; flex-wrap: wrap; justify-content: space-between; row-gap: 6px;
+    border-radius: 16px;
+  }
+  .lr-tts-rate { width: 92px; }
+  .lr-tts-voice { max-width: 132px; }
+}

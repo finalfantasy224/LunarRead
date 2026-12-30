@@ -1,6 +1,8 @@
 // web/js/reader/view.js — 阅读器视图层：正文渲染、滚动进度、主题与排版、目录、书内查找、键盘/触摸
 // 只操作 host 内部 DOM；沉浸式由外壳的 data-immersive 表示，这里只管自身顶栏/底栏的显隐。
 
+import { createTts } from './tts.js';
+
 const THEMES = ['paper', 'day', 'night', 'eye'];
 const FAMILIES = ['serif', 'sans'];
 const WIDTHS = [640, 760, 920, 0];
@@ -8,7 +10,8 @@ const MAX_FIND_MARKS = 500;
 const NOT_TEXT_TAGS = /^(script|style|link|meta|iframe|object|embed|form|input|button|select|textarea|noscript|template|base)$/i;
 
 export const DEFAULT_PREFS = {
-  theme: 'paper', fontSize: 18, lineHeight: 1.8, fontFamily: 'serif', pageWidth: 760, paragraphSpacing: 0.7 };
+  theme: 'paper', fontSize: 18, lineHeight: 1.8, fontFamily: 'serif', pageWidth: 760, paragraphSpacing: 0.7,
+  ttsRate: 1, ttsVoice: '' };
 
 const pairUp = (pairs) => pairs.map(([value, label]) => ({ value, label }));
 const THEME_OPTIONS = pairUp([['paper', '纸'], ['day', '日'], ['night', '夜'], ['eye', '护眼']]);
@@ -33,6 +36,8 @@ export function normalizePrefs(patch, base) {
     paragraphSpacing: Math.round(clampNumber(pick('paragraphSpacing'), 0, 2, DEFAULT_PREFS.paragraphSpacing) * 100) / 100,
     fontFamily: FAMILIES.includes(pick('fontFamily')) ? pick('fontFamily') : DEFAULT_PREFS.fontFamily,
     pageWidth: WIDTHS.includes(width) ? width : DEFAULT_PREFS.pageWidth,
+    ttsRate: Math.round(clampNumber(pick('ttsRate'), 0.6, 1.8, DEFAULT_PREFS.ttsRate) * 10) / 10,
+    ttsVoice: typeof pick('ttsVoice') === 'string' ? pick('ttsVoice').slice(0, 120) : '',
   };
 }
 
@@ -121,8 +126,9 @@ export function createView({ host, prefs, handlers = {} }) {
   const titleEl = el(doc, 'div', 'lr-booktitle', '');
   const tocBtn = button(doc, 'lr-btn lr-toc-btn', '☰', '目录');
   const aaBtn = button(doc, 'lr-btn lr-aa-btn', 'Aa', '排版设置');
+  const ttsBtn = button(doc, 'lr-btn lr-tts-btn', '听', '朗读本章');
   const topbar = el(doc, 'header', 'lr-topbar');
-  topbar.append(backBtn, titleEl, tocBtn, aaBtn);
+  topbar.append(backBtn, titleEl, ttsBtn, tocBtn, aaBtn);
   const prevBtn = button(doc, 'lr-btn lr-prev', '上一章');
   const nextBtn = button(doc, 'lr-btn lr-next', '下一章');
   const slider = Object.assign(el(doc, 'input', 'lr-slider'), { type: 'range', min: '0', max: '1000', step: '1', value: '0' });
@@ -147,6 +153,20 @@ export function createView({ host, prefs, handlers = {} }) {
   findBar.append(findInput, findCount, findPrev, findNext, findClose);
   const toastEl = el(doc, 'div', 'lr-toast');
   const panel = el(doc, 'div', 'lr-panel');
+
+  /* --------------------------------------------------------------- 朗读条 */
+  const ttsPlay = button(doc, 'lr-btn lr-tts-play', '播放', '播放或暂停朗读');
+  const ttsStop = button(doc, 'lr-btn lr-tts-close', '停止');
+  const ttsRateLabel = el(doc, 'span', 'lr-tts-label', '语速 1.0×');
+  const ttsRate = Object.assign(el(doc, 'input', 'lr-tts-rate'), {
+    type: 'range', min: '0.6', max: '1.8', step: '0.1', value: '1',
+  });
+  ttsRate.setAttribute('aria-label', '朗读语速');
+  const ttsVoiceSel = el(doc, 'select', 'lr-tts-voice');
+  ttsVoiceSel.setAttribute('aria-label', '朗读音色');
+  const ttsBar = el(doc, 'div', 'lr-ttsbar');
+  ttsBar.hidden = true;
+  ttsBar.append(ttsPlay, ttsRate, ttsRateLabel, ttsVoiceSel, ttsStop);
   /* ------------------------------------------------------------- Aa 面板 */
   function segmented(options, apply) {
     const wrap = el(doc, 'div', 'lr-seg');
@@ -190,7 +210,7 @@ export function createView({ host, prefs, handlers = {} }) {
     panel.appendChild(row);
   }
   for (const node of [status, drawer, findBar, panel, toastEl, scrim]) node.hidden = true;
-  root.append(scroller, topbar, bottombar, scrim, findBar, drawer, panel, status, toastEl);
+  root.append(scroller, topbar, bottombar, ttsBar, scrim, findBar, drawer, panel, status, toastEl);
   host.replaceChildren(); // 清掉外壳的占位骨架，别让转圈动画留在阅读器下面
   host.appendChild(root);
   /* ----------------------------------------------------------- 排版应用 */
@@ -205,6 +225,8 @@ export function createView({ host, prefs, handlers = {} }) {
     for (const [control, value] of [[themeSeg, current.theme], [familySeg, current.fontFamily],
       [widthSeg, current.pageWidth], [fontSizeRange, current.fontSize],
       [lineHeightRange, current.lineHeight], [gapRange, current.paragraphSpacing]]) control.sync(value);
+    ttsRate.value = String(current.ttsRate);
+    ttsRateLabel.textContent = `语速 ${current.ttsRate.toFixed(1)}×`;
   }
 
   function setPrefs(patch) {
@@ -258,6 +280,7 @@ export function createView({ host, prefs, handlers = {} }) {
   /* --------------------------------------------------------------- 渲染 */
   function render(payload, options = {}) {
     if (Number.isFinite(options.index)) chapterIndex = options.index;
+    stopTts(); // 换章就停下来，避免念着上一章
     clearFindMarks();
     content.replaceChildren();
     if (typeof payload === 'string') insertHtml(content, payload);
@@ -459,6 +482,11 @@ export function createView({ host, prefs, handlers = {} }) {
     }
     if (editing) return;
     if (target && target.closest && target.closest('button')) return;
+    if (key === 't' || key === 'T') {
+      event.preventDefault();
+      toggleTts();
+      return;
+    }
     const down = key === 'ArrowDown' || key === 'PageDown' || key === ' ' || key === 'Spacebar';
     const up = key === 'ArrowUp' || key === 'PageUp';
     if (key === 'ArrowLeft') fire('onPrev');
@@ -552,6 +580,181 @@ export function createView({ host, prefs, handlers = {} }) {
   applyPrefs();
   syncProgress();
   /* ------------------------------------------------------------------ API */
+
+  /* --------------------------------------------------------------- 朗读 */
+  // 用浏览器原生 speechSynthesis，零依赖；不支持时把入口藏掉
+  const ttsSupported = Boolean(win.speechSynthesis && win.SpeechSynthesisUtterance);
+  if (!ttsSupported) ttsBtn.hidden = true;
+
+  let tts = null;
+  let ttsRawText = '';
+  let ttsOffset = 0;
+
+  function textNodesWithOffsets() {
+    const items = [];
+    const walker = doc.createTreeWalker(content, 4 /* NodeFilter.SHOW_TEXT */, null);
+    let acc = 0;
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      items.push({ node, start: acc });
+      acc += node.nodeValue.length;
+    }
+    return items;
+  }
+
+  /** 把「段落文本 + 起始偏移」映射成 DOM Range；找不到就返回 null（只影响高亮，不影响朗读） */
+  function rangeForSegment(text, fromOffset) {
+    const start = ttsRawText.indexOf(text, fromOffset);
+    if (start < 0) return { range: null, next: fromOffset };
+    const items = textNodesWithOffsets();
+    const locate = (pos) => {
+      for (const item of items) {
+        const len = item.node.nodeValue.length;
+        if (pos <= item.start + len) return { node: item.node, offset: Math.max(0, pos - item.start) };
+      }
+      return null;
+    };
+    const from = locate(start);
+    const to = locate(start + text.length);
+    if (!from || !to) return { range: null, next: start + text.length };
+    const range = doc.createRange();
+    try {
+      range.setStart(from.node, from.offset);
+      range.setEnd(to.node, to.offset);
+    } catch {
+      return { range: null, next: start + text.length };
+    }
+    return { range, next: start + text.length };
+  }
+
+  function paintSegment(range) {
+    if (!(win.CSS && win.CSS.highlights && win.Highlight)) return; // Safari 17+/Chrome 105+
+    if (!range) {
+      win.CSS.highlights.delete('lr-tts');
+      return;
+    }
+    win.CSS.highlights.set('lr-tts', new win.Highlight(range));
+  }
+
+  function revealRange(range) {
+    if (!range) return;
+    const rect = range.getBoundingClientRect();
+    const frame = scroller.getBoundingClientRect();
+    if (rect.top < frame.top + 40 || rect.bottom > frame.bottom - 40) {
+      scroller.scrollTop += rect.top - frame.top - frame.height * 0.28;
+    }
+  }
+
+  function fillVoices() {
+    if (!tts) return;
+    const list = tts.voices();
+    if (!list.length) return;
+    const zh = list.filter((voice) => /^zh|chinese|中文|普通话/i.test(`${voice.lang} ${voice.name}`));
+    const rest = list.filter((voice) => !zh.includes(voice));
+    const options = [...zh, ...rest].map((voice) =>
+      Object.assign(doc.createElement('option'), { value: voice.name, textContent: `${voice.name} · ${voice.lang}` }));
+    ttsVoiceSel.replaceChildren(...options);
+    const known = current.ttsVoice && list.some((voice) => voice.name === current.ttsVoice);
+    const preferred = known ? current.ttsVoice : (zh[0] && zh[0].name) || '';
+    if (preferred) ttsVoiceSel.value = preferred;
+    // 没选过音色时记住自动挑的那个，换设备朗读音色也能一致
+    if (!known && preferred) {
+      current = { ...current, ttsVoice: preferred };
+      fire('onPrefsChange', { ...current });
+    }
+  }
+
+  function ensureTts() {
+    if (tts) return tts;
+    tts = createTts({
+      doc,
+      onState(state) {
+        ttsPlay.textContent = state === 'playing' ? '暂停' : '播放';
+        ttsBtn.classList.toggle('is-on', state === 'playing');
+        if (state === 'idle') paintSegment(null);
+      },
+      onSegment(index, text) {
+        const found = rangeForSegment(text, ttsOffset);
+        ttsOffset = found.next;
+        paintSegment(found.range);
+        revealRange(found.range);
+      },
+      onEnd() {
+        toast('本章读完了');
+        paintSegment(null);
+      },
+    });
+    tts.setRate(current.ttsRate);
+    tts.setVoice(current.ttsVoice);
+    fillVoices();
+    if (win.speechSynthesis && typeof win.speechSynthesis.onvoiceschanged !== 'undefined') {
+      win.speechSynthesis.onvoiceschanged = fillVoices;
+    }
+    return tts;
+  }
+
+  function startTts() {
+    if (!ttsSupported) {
+      toast('当前浏览器不支持朗读');
+      return;
+    }
+    const text = content.textContent || '';
+    if (!text.trim()) {
+      toast('这一章没有可朗读的文字');
+      return;
+    }
+    const engine = ensureTts();
+    if (engine.state === 'idle') {
+      ttsRawText = text;
+      ttsOffset = 0;
+      const count = engine.load(text);
+      if (!count) {
+        toast('这一章没有可朗读的文字');
+        return;
+      }
+    }
+    ttsBar.hidden = false;
+    engine.play();
+  }
+
+  function stopTts() {
+    if (!tts) return;
+    tts.stop();
+    paintSegment(null);
+  }
+
+  function toggleTts() {
+    if (!tts) {
+      startTts();
+      return;
+    }
+    if (tts.state === 'idle') {
+      startTts();
+      return;
+    }
+    tts.toggle();
+    if (tts.state === 'idle') ttsBar.hidden = true;
+  }
+
+  ttsBtn.addEventListener('click', toggleTts);
+  ttsPlay.addEventListener('click', () => {
+    if (!tts) startTts();
+    else tts.toggle();
+  });
+  ttsStop.addEventListener('click', () => {
+    stopTts();
+    ttsBar.hidden = true;
+  });
+  ttsRate.addEventListener('input', () => {
+    const rate = tts ? tts.setRate(ttsRate.value) : Number(ttsRate.value) || 1;
+    ttsRateLabel.textContent = `语速 ${rate.toFixed(1)}×`;
+    setPrefs({ ttsRate: rate });
+  });
+  ttsVoiceSel.addEventListener('change', () => {
+    if (tts) tts.setVoice(ttsVoiceSel.value);
+    setPrefs({ ttsVoice: ttsVoiceSel.value });
+  });
+
   return {
     root,
     content,
@@ -566,6 +769,8 @@ export function createView({ host, prefs, handlers = {} }) {
     toggleToc,
     togglePanel,
     toggleChrome,
+    toggleTts,
+    stopTts,
     scrollToAnchor: scrollToLocator,
     getPrefs: () => ({ ...current }),
     setLoading(message) { setStatus(message || '加载中…', null, true); },
@@ -591,6 +796,10 @@ export function createView({ host, prefs, handlers = {} }) {
       }
       listeners.length = 0;
       statusRetry.onclick = null;
+      if (tts) {
+        try { tts.destroy(); } catch { /* 忽略 */ }
+        tts = null;
+      }
       findMarks = [];
       content.replaceChildren();
       if (root.parentNode) root.parentNode.removeChild(root);
