@@ -47,3 +47,20 @@ jobs:
           curl -fsS localhost:7788/api/site
           echo '--- 首页 ---'
           curl -fsS -o /dev/null -w 'home=%{http_code}\n' localhost:7788/
+
+  offline-e2e:
+    name: 离线端到端（本地夹具）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      # 自带假书站与临时数据目录，不依赖任何外部站点：
+      # 订阅 → 书源稳定 id → 搜索 → 目录 → 正文 → 书架 → 进度 → 刷新不断链 → 后台
+      - run: npm run e2e

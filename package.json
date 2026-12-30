@@ -11,7 +11,8 @@
     "start": "node server/main.js",
     "dev": "node --watch server/main.js",
     "fixture": "node scripts/fixture.mjs",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "e2e": "node scripts/e2e-offline.mjs"
   },
   "dependencies": {
     "iconv-lite": "^0.6.3",
