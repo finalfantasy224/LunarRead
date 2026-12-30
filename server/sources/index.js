@@ -1,16 +1,35 @@
+import fsForCache from 'node:fs';
 import path from 'node:path';
 import { createFetcher, isPrivateHost, assertPublicUrl } from '../lib/fetch.js';
 import { sanitizeChapterHtml, extractMainText, textToHtml, readableLength } from '../lib/sanitize.js';
 import { makeBookId, uniqueBy, clampInt, normalizeTitle } from '../lib/util.js';
-import { getSourceRow, listSourceRows, upsertBuiltinSource } from '../lib/db.js';
+import { getSetting, getSourceRow, listSourceRows, upsertBuiltinSource } from '../lib/db.js';
 
 const BUILTIN_FILES = ['./gutenberg.js', './standardebooks.js', './ctext.js', './gushiwen.js'];
 
-/** 搜索/推荐结果的短时缓存：公版站很慢，重复搜索不该再等一次 */
+/**
+ * 搜索/推荐结果的短时缓存：公版站很慢，重复搜索不该再等一次。
+ * 注意「空结果」和「失败」也要缓存——否则每次进首页都会重新去等最慢/最挂的那个源。
+ * 有效期跟随后台设置「搜索缓存时长」（0 = 关闭缓存）。
+ */
 const RESULT_CACHE = new Map();
-const SEARCH_TTL_MS = 10 * 60 * 1000;
-const EXPLORE_TTL_MS = 5 * 60 * 1000;
-const CACHE_MAX = 300;
+const CACHE_MAX = 500;
+const NEGATIVE_TTL_MS = 90 * 1000; // 失败：90 秒内不重复重试
+const EMPTY_TTL_MS = 2 * 60 * 1000; // 空结果：2 分钟内复用
+
+function searchTtlMs() {
+  const hours = Number(getSetting('searchCacheTtlHours', 10));
+  if (!Number.isFinite(hours) || hours <= 0) return 0;
+  return Math.min(168, hours) * 3600 * 1000;
+}
+
+/** 按结果类型决定缓存时长（成功/空/失败三档） */
+function ttlFor({ items, error }, baseTtl) {
+  if (baseTtl <= 0) return 0;
+  if (error) return Math.min(NEGATIVE_TTL_MS, baseTtl);
+  if (!items || items.length === 0) return Math.min(EMPTY_TTL_MS, baseTtl);
+  return baseTtl;
+}
 
 function cacheGet(key) {
   const hit = RESULT_CACHE.get(key);
@@ -149,18 +168,27 @@ async function searchOneSourceNetwork(row, { q, limit, timeoutMs }) {
       (Array.isArray(raw) ? raw : []).map((card) => normalizeCard(row, card)).filter(Boolean),
       (card) => `${normalizeTitle(card.title)}|${card.author}`,
     ).slice(0, limit);
-    if (items.length > 0) cacheSet(searchCacheKey(row, q, limit), items, SEARCH_TTL_MS);
     return { ...base, items };
   } catch (error) {
     return { ...base, error: String(error?.message || error) };
   }
 }
 
+function cacheFilled(group, key, baseTtl) {
+  const ttl = ttlFor(group, baseTtl ?? searchTtlMs());
+  if (ttl > 0 && key) cacheSet(key, { items: group.items, error: group.error }, ttl);
+  return group;
+}
+
 /** 单源搜索（先查缓存，未命中再跑网络） */
 async function searchOneSource(row, opts) {
-  const cached = cacheGet(searchCacheKey(row, opts.q, opts.limit));
-  if (cached) return { ...groupBase(row), items: cached, cached: true };
-  return searchOneSourceNetwork(row, opts);
+  const key = searchCacheKey(row, opts.q, opts.limit);
+  const cached = cacheGet(key);
+  if (cached) {
+    return { ...groupBase(row), items: cached.items || [], error: cached.error || null, cached: true };
+  }
+  const group = await searchOneSourceNetwork(row, opts);
+  return cacheFilled(group, key);
 }
 
 /** 聚合搜索：并发跑各源，单源失败只影响该组 */
@@ -202,14 +230,14 @@ export async function searchStream({ q, sources, limit = 12, timeoutMs = 25000, 
       pending.push(row);
       continue;
     }
-    await emit({ ...groupBase(row), items: cached, cached: true });
+    await emit({ ...groupBase(row), items: cached.items || [], error: cached.error || null, cached: true });
   }
 
   // 第二阶段：其余源并发跑，谁先回来先推谁
   await Promise.all(
     pending.map(async (row) => {
       const group = await searchOneSourceNetwork(row, { q, limit, timeoutMs });
-      await emit(group);
+      await emit(cacheFilled(group, searchCacheKey(row, q, limit)));
     }),
   );
 
@@ -223,7 +251,7 @@ export async function exploreAll({ sources, limit = 12, timeoutMs = 25000 }) {
       const base = { sourceId: row.id, sourceName: row.name, sourceKind: row.kind, items: [], error: null };
       const cacheKey = `e|${row.id}|${limit}`;
       const cached = cacheGet(cacheKey);
-      if (cached) return { ...base, items: cached, cached: true };
+      if (cached) return { ...base, items: cached.items || [], error: cached.error || null, cached: true };
       try {
         const adapter = await adapterForRow(row);
         if (!adapter?.explore) return { ...base, error: '该书源没有推荐内容' };
@@ -233,10 +261,15 @@ export async function exploreAll({ sources, limit = 12, timeoutMs = 25000 }) {
           (Array.isArray(raw) ? raw : []).map((card) => normalizeCard(row, card)).filter(Boolean),
           (card) => card.key,
         ).slice(0, limit);
-        if (items.length > 0) cacheSet(cacheKey, items, EXPLORE_TTL_MS);
-        return { ...base, items };
+        const group = { ...base, items };
+        const ttl = ttlFor(group, Math.min(searchTtlMs(), 30 * 60 * 1000));
+        if (ttl > 0) cacheSet(cacheKey, { items, error: null }, ttl);
+        return group;
       } catch (error) {
-        return { ...base, error: String(error?.message || error) };
+        const group = { ...base, error: String(error?.message || error) };
+        const ttl = ttlFor(group, Math.min(searchTtlMs(), 30 * 60 * 1000));
+        if (ttl > 0) cacheSet(cacheKey, { items: [], error: group.error }, ttl);
+        return group;
       }
     }),
   );
@@ -323,6 +356,41 @@ export async function downloadBookFile({ url, timeoutMs = 150000 }) {
   return { buffer: bytes, ext, mime: isEpub ? 'application/epub+zip' : 'text/plain; charset=utf-8' };
 }
 
+/**
+ * 封面磁盘缓存的轻度淘汰：只按「文件数 + 总大小」兜底，避免长期运行把磁盘吃满。
+ * 每次抓新图后记账，每 25 次检查一次（readdir+stat 有成本，不必每次都跑）。
+ */
+let imageWrites = 0;
+export function evictCacheDir(dir, { maxFiles = 600, maxBytes = 96 * 1024 * 1024 } = {}) {
+  try {
+    const files = fsForCache.readdirSync(dir).filter((name) => name.endsWith('.bin'));
+    if (files.length <= maxFiles) {
+      const sizes = files.reduce((sum, name) => sum + (fsForCache.statSync(path.join(dir, name)).size || 0), 0);
+      if (sizes <= maxBytes) return 0;
+    }
+    const entries = files.map((name) => {
+      const full = path.join(dir, name);
+      const stat = fsForCache.statSync(full);
+      return { full, size: stat.size, at: stat.mtimeMs };
+    });
+    entries.sort((a, b) => a.at - b.at); // 最旧的先删
+    let total = entries.reduce((sum, item) => sum + item.size, 0);
+    let count = entries.length;
+    let removed = 0;
+    for (const item of entries) {
+      if (count <= maxFiles && total <= maxBytes) break;
+      fsForCache.rmSync(item.full, { force: true });
+      fsForCache.rmSync(item.full + '.json', { force: true });
+      total -= item.size;
+      count -= 1;
+      removed += 1;
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
 /** 图片代理（封面），带磁盘缓存 */
 export async function proxyImage(rawUrl, cacheDir) {
   const url = assertPublicUrl(rawUrl);
@@ -344,6 +412,8 @@ export async function proxyImage(rawUrl, cacheDir) {
   if (!/^image\//.test(type)) throw Object.assign(new Error('目标不是图片'), { status: 502 });
   fs.writeFileSync(cached, response.bytes);
   fs.writeFileSync(meta, JSON.stringify({ type, at: Date.now() }));
+  imageWrites += 1;
+  if (imageWrites % 25 === 0) setImmediate(() => evictCacheDir(cacheDir));
   return { type, buffer: response.bytes, cached: false };
 }
 

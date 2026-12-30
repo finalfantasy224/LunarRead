@@ -162,6 +162,31 @@ function streamFile(res, filePath, filename) {
   fs.createReadStream(filePath).pipe(res);
 }
 
+/**
+ * 同一章并发去重：翻页 + 预取常常同时请求同一章，没有它就会把源站打两次。
+ * 结果写进 chapter_cache，后续请求直接命中缓存。
+ */
+const chapterInflight = new Map();
+
+function loadChapterShared({ record, sourceRow, chapter, idx }) {
+  const key = `${record.id}:${idx}`;
+  const running = chapterInflight.get(key);
+  if (running) return running;
+  if (process.env.LUNARREAD_DEBUG) console.log(`[chapter] 去重后发起上游抓取 ${key}`);
+  const task = (async () => {
+    try {
+      const result = await fetchChapter({ sourceRow, book: record, chapter });
+      writeChapterCache(record.id, idx, result.title, result.html);
+      return result;
+    } catch (error) {
+      throw sourceFailed(String(error?.message || error));
+    }
+  })();
+  chapterInflight.set(key, task);
+  task.finally(() => chapterInflight.delete(key));
+  return task;
+}
+
 function downloadCandidates(record) {
   const urls = [];
   if (record.url) urls.push(record.url);
@@ -308,20 +333,15 @@ export function registerBookRoutes(router) {
       });
     }
 
-    try {
-      const result = await fetchChapter({ sourceRow, book: record, chapter });
-      writeChapterCache(record.id, idx, result.title, result.html);
-      sendOk(res, {
-        index: idx,
-        title: result.title || chapter.title,
-        html: result.html,
-        prev: idx > 0 ? idx - 1 : null,
-        next: idx + 1 < chapters.length ? idx + 1 : null,
-        total: chapters.length,
-      });
-    } catch (error) {
-      throw sourceFailed(String(error?.message || error));
-    }
+    const payload = await loadChapterShared({ record, sourceRow, chapter, idx });
+    sendOk(res, {
+      index: idx,
+      title: payload.title || chapter.title,
+      html: payload.html,
+      prev: idx > 0 ? idx - 1 : null,
+      next: idx + 1 < chapters.length ? idx + 1 : null,
+      total: chapters.length,
+    });
   });
 
   router.get('/api/book/:id/file', async ({ params, res, user }) => {
