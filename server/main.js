@@ -54,14 +54,26 @@ function serveStatic(req, res, pathname) {
   }
   if (stat.isDirectory()) return false;
   const ext = path.extname(target).toLowerCase();
+  const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  const lastModified = new Date(stat.mtimeMs).toUTCString();
+  // HTML 与 sw.js 必须每次校验；其余静态资源用 ETag 做协商缓存（命中 304，不重复下载）
+  const noStore = ext === '.html' || path.basename(target) === 'sw.js';
+  const cacheControl = noStore ? 'no-store' : 'public, max-age=60, must-revalidate';
+
+  if (!noStore && req.headers['if-none-match'] === etag) {
+    res.writeHead(304, { etag, 'cache-control': cacheControl });
+    res.end();
+    return true;
+  }
+
   const headers = {
     'content-type': MIME[ext] || 'application/octet-stream',
     'content-length': stat.size,
-    'cache-control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+    'cache-control': cacheControl,
+    etag,
+    'last-modified': lastModified,
     'x-content-type-options': 'nosniff',
   };
-  // service worker 必须能感知更新
-  if (path.basename(target) === 'sw.js') headers['cache-control'] = 'no-cache';
   res.writeHead(200, headers);
   if (req.method === 'HEAD') {
     res.end();

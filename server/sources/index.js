@@ -343,17 +343,88 @@ export async function fetchChapter({ sourceRow, book, chapter, timeoutMs = 25000
   };
 }
 
-/** 下载整本文件（epub/txt）到 data/books，返回 {buffer, mime, ext} */
-export async function downloadBookFile({ url, timeoutMs = 150000 }) {
-  if (!url) throw Object.assign(new Error('该书没有可下载的文件地址'), { status: 400 });
+/**
+ * 流式下载整本文件到磁盘：大书（60MB 上限）不再整块驻留内存。
+ * 边下边写临时文件，成功后按魔数判断 epub/txt 并改名，失败清理。
+ * @returns {{ filePath: string, ext: 'epub'|'txt', size: number }}
+ */
+export async function downloadBookFileTo({ url, destPath, timeoutMs = 120000, maxBytes = 60 * 1024 * 1024 }) {
+  const { pipeline } = await import('node:stream/promises');
+  const { Readable, Transform } = await import('node:stream');
   assertPublicUrl(url);
-  const fetcher = createFetcher({ prefix: 'download' });
-  const response = await fetcher.fetch(url, { as: 'bytes', timeoutMs, maxBytes: 60 * 1024 * 1024 });
-  if (!response.ok) throw Object.assign(new Error(`下载失败（HTTP ${response.status}）`), { status: 502, code: 'SOURCE_FAILED' });
-  const bytes = response.bytes;
-  const isEpub = bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b;
-  const ext = isEpub ? 'epub' : 'txt';
-  return { buffer: bytes, ext, mime: isEpub ? 'application/epub+zip' : 'text/plain; charset=utf-8' };
+
+  const tmp = `${destPath}.part`;
+  let head = Buffer.alloc(0);
+  let total = 0;
+
+  const counter = () =>
+    new Transform({
+      transform(chunk, _enc, callback) {
+        total += chunk.length;
+        if (total > maxBytes) {
+          callback(new Error(`文件超过 ${Math.round(maxBytes / 1024 / 1024)}MB 上限`));
+          return;
+        }
+        if (head.length < 8) head = Buffer.concat([head, chunk.subarray(0, 8 - head.length)]);
+        callback(null, chunk);
+      },
+    });
+
+  const write = async (source) => {
+    await pipeline(source, counter(), fsForCache.createWriteStream(tmp));
+  };
+
+  try {
+    try {
+      const response = await fetch(url, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { 'user-agent': 'lunarread/0.1', accept: 'application/epub+zip,text/plain,*/*' },
+      });
+      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { fallback: true });
+      if (!response.body) throw new Error('响应没有内容');
+      await write(Readable.fromWeb(response.body));
+    } catch (error) {
+      if (error?.message?.includes('上限')) throw error;
+      // 走 node:https 兜底通道（部分线路 undici 会稳定失败）
+      head = Buffer.alloc(0);
+      total = 0;
+      const https = await import('node:https');
+      await new Promise((resolve, reject) => {
+        const request = https.request(
+          url,
+          { family: 4, timeout: timeoutMs, headers: { 'user-agent': 'lunarread/0.1' } },
+          (response) => {
+            if (response.statusCode !== 200) {
+              response.resume();
+              reject(new Error(`HTTP ${response.statusCode}`));
+              return;
+            }
+            write(response).then(resolve, reject);
+          },
+        );
+        request.on('timeout', () => request.destroy(new Error('下载超时')));
+        request.on('error', reject);
+        request.end();
+      });
+    }
+
+    if (total < 1024) throw new Error('下载到的文件太小，可能不是正文');
+    if (head.subarray(0, 16).toString('latin1').trimStart().startsWith('<')) {
+      throw new Error('站点返回了网页而不是书文件（可能需要人机验证）');
+    }
+    const ext = head[0] === 0x50 && head[1] === 0x4b ? 'epub' : 'txt';
+    const filePath = `${destPath}.${ext}`;
+    fsForCache.renameSync(tmp, filePath);
+    return { filePath, ext, size: total };
+  } catch (error) {
+    try {
+      fsForCache.rmSync(tmp, { force: true });
+    } catch {
+      /* 清理失败忽略 */
+    }
+    throw error;
+  }
 }
 
 /**

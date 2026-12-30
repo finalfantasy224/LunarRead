@@ -17,7 +17,7 @@ import {
   splitBookId,
 } from '../lib/util.js';
 import {
-  downloadBookFile,
+  downloadBookFileTo,
   exploreAll,
   fetchBookDetail,
   fetchChapter,
@@ -209,14 +209,12 @@ async function ensureFile(record) {
   for (const url of candidates) {
     try {
       // 单个候选只给 60 秒，超时就换下一个，避免卡在某个慢镜像上
-      const { buffer, ext } = await downloadBookFile({ url, timeoutMs: 60000 });
-      if (buffer.length < 1024) throw new Error('下载到的文件太小，可能不是正文');
-      // 防人机验证页：HTML 页面的开头是 '<'
-      const head = buffer.subarray(0, 64).toString('latin1').trimStart();
-      if (head.startsWith('<')) throw new Error('站点返回了网页而不是书文件（可能需要人机验证）');
-      const target = path.join(paths.books, `${record.id}.${ext}`);
-      fs.writeFileSync(target, buffer);
-      return updateBook(record.id, { filePath: target, cached: true, format: ext, url });
+      const { filePath, ext } = await downloadBookFileTo({
+        url,
+        destPath: path.join(paths.books, record.id),
+        timeoutMs: 60000,
+      });
+      return updateBook(record.id, { filePath, cached: true, format: ext, url });
     } catch (error) {
       lastError = error;
     }

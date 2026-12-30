@@ -157,18 +157,58 @@ export function toast(message, { type = 'info', duration = 3200 } = {}) {
 /* ==================== 弹窗 ==================== */
 
 // modal({title, body, actions:[{label, variant, onClick(close)}], size}) -> {close, body}
+const FOCUSABLE =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function modal({ title = '', body = null, actions = [], size = 'md', onClose } = {}) {
   const mask = h('div', { class: 'modal-mask' });
+  // 打开前的焦点，关闭时还回去（键盘/读屏用户不会丢失位置）
+  const previousFocus = document.activeElement;
   const close = () => {
     if (mask.dataset.closed === '1') return;
     mask.dataset.closed = '1';
     mask.classList.remove('in');
     document.removeEventListener('keydown', onKey);
     setTimeout(() => mask.remove(), 200);
+    if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === 'function') {
+      try {
+        previousFocus.focus();
+      } catch {
+        /* 元素已不可聚焦 */
+      }
+    }
     onClose?.();
   };
   const onKey = (event) => {
-    if (event.key === 'Escape') close();
+    if (event.key === 'Escape') {
+      close();
+      return;
+    }
+    if (event.key !== 'Tab' || mask.dataset.closed === '1') return;
+    // 焦点陷阱：Tab 只在弹窗内循环
+    const list = Array.from(dialog.querySelectorAll(FOCUSABLE)).filter(
+      (el) => el.offsetWidth > 0 || el.offsetHeight > 0 || el === document.activeElement,
+    );
+    if (list.length === 0) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = list[0];
+    const last = list[list.length - 1];
+    const active = document.activeElement;
+    if (!dialog.contains(active)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+      return;
+    }
+    if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+    }
   };
   const bodyEl = h('div', { class: 'modal-body' });
   if (body instanceof Node) bodyEl.append(body);
@@ -181,7 +221,7 @@ export function modal({ title = '', body = null, actions = [], size = 'md', onCl
         onClick: () => action.onClick?.(close),
       }, action.label)))
     : null;
-  const dialog = h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title || '对话框' },
+  const dialog = h('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-label': title || '对话框', tabindex: '-1' },
     h('div', { class: 'modal-head' },
       h('h2', { class: 'modal-title', text: title }),
       h('button', { class: 'icon-btn', type: 'button', 'aria-label': '关闭', onClick: close }, icon('close', 18))),
@@ -194,7 +234,16 @@ export function modal({ title = '', body = null, actions = [], size = 'md', onCl
   });
   (document.getElementById('modals') || document.body).append(mask);
   document.addEventListener('keydown', onKey);
-  requestAnimationFrame(() => mask.classList.add('in'));
+  requestAnimationFrame(() => {
+    mask.classList.add('in');
+    // 默认聚焦第一个可交互元素，没有就聚焦对话框本身
+    const first = dialog.querySelector(FOCUSABLE);
+    try {
+      (first || dialog).focus({ preventScroll: true });
+    } catch {
+      /* 忽略 */
+    }
+  });
   return { close, el: mask, body: bodyEl };
 }
 

@@ -416,12 +416,47 @@ async function handleRoute() {
 
 /* ==================== 启动 ==================== */
 
+/** 新版本就绪时在底部弹一条提示，避免用户一直跑旧代码 */
+function showUpdateBar() {
+  if (document.getElementById('lr-update-bar')) return;
+  const bar = h('div', { id: 'lr-update-bar', class: 'update-bar', role: 'status' },
+    icon('refresh', 16),
+    h('span', { class: 'update-text', text: '新版本已就绪' }),
+    h('button', {
+      class: 'btn btn-primary btn-sm',
+      type: 'button',
+      onClick: () => location.reload(),
+    }, '刷新页面'),
+    h('button', {
+      class: 'icon-btn',
+      type: 'button',
+      'aria-label': '稍后再说',
+      onClick: () => bar.remove(),
+    }, icon('close', 16)),
+  );
+  document.body.append(bar);
+}
+
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch((error) => {
-      console.warn('[sw] 注册失败', error);
-    });
+    navigator.serviceWorker
+      .register('./sw.js')
+      .then((registration) => {
+        // 只有「本来就有 controller」时，新的 SW 接管才意味着确实更新了
+        const hadController = Boolean(navigator.serviceWorker.controller);
+        let prompted = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (!hadController || prompted) return;
+          prompted = true;
+          showUpdateBar();
+        });
+        // 长开标签页也能发现更新（默认 30 分钟）
+        setInterval(() => registration.update().catch(() => {}), 30 * 60 * 1000);
+      })
+      .catch((error) => {
+        console.warn('[sw] 注册失败', error);
+      });
   });
 }
 
