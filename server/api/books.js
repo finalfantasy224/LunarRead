@@ -187,12 +187,25 @@ function loadChapterShared({ record, sourceRow, chapter, idx }) {
   return task;
 }
 
+/**
+ * 已知限速很狠的主站 → 更快镜像。gutenberg.pglaf.org 实测单连接快 2~5 倍，
+ * 分片并发后差距更大；老记录里存的候选可能只有主站，这里顺手补上镜像。
+ */
+const FAST_MIRRORS = [['https://www.gutenberg.org/', 'https://gutenberg.pglaf.org/']];
+
+function withMirrorFirst(url) {
+  for (const [from, to] of FAST_MIRRORS) {
+    if (url.startsWith(from)) return [url.replace(from, to), url];
+  }
+  return [url];
+}
+
 function downloadCandidates(record) {
   const urls = [];
-  if (record.url) urls.push(record.url);
+  if (record.url) urls.push(...withMirrorFirst(record.url));
   try {
     for (const item of JSON.parse(record.downloads_json || '[]')) {
-      if (item?.url && /\.(epub|txt)(\?|$)/i.test(item.url)) urls.push(item.url);
+      if (item?.url && /\.(epub|txt)(\?|$)/i.test(item.url)) urls.push(...withMirrorFirst(item.url));
     }
   } catch {
     /* 旧记录没有候选列表 */
@@ -200,7 +213,28 @@ function downloadCandidates(record) {
   return [...new Set(urls)];
 }
 
-async function ensureFile(record) {
+/** 同一本书的下载只跑一次：详情页预取与用户点开阅读会同时触发 */
+const fileInflight = new Map();
+
+function ensureFile(record) {
+  if (record.file_path && fs.existsSync(record.file_path)) return Promise.resolve(record);
+  const key = record.id;
+  const running = fileInflight.get(key);
+  if (running) return running;
+  const task = ensureFileInner(record).finally(() => fileInflight.delete(key));
+  fileInflight.set(key, task);
+  return task;
+}
+
+/** 打开详情页时顺手把整本文件拉下来，等用户点「阅读」时通常已经就绪 */
+function prefetchFile(record) {
+  if (record.format === 'stream' || record.cached || fileInflight.has(record.id)) return;
+  ensureFile(record).catch(() => {
+    /* 预取失败不影响浏览，真正点开时会带更长的重试 */
+  });
+}
+
+async function ensureFileInner(record) {
   if (record.file_path && fs.existsSync(record.file_path)) return record;
   const candidates = downloadCandidates(record);
   if (candidates.length === 0) throw badRequest('这本书没有可下载的文件地址');
@@ -307,6 +341,7 @@ export function registerBookRoutes(router) {
     const { record, sourceRow } = await resolveRecord(user, params.id, {
       refresh: params.id ? false : false,
     });
+    prefetchFile(record); // 后台预下载，用户点阅读时就不用等
     const progress = getProgress(user.id, record.id);
     sendOk(res, { book: serializeBook(record, sourceRow), inShelf: Boolean(record.in_shelf), progress });
   });

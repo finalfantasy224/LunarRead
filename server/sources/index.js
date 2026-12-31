@@ -5,7 +5,7 @@ import { sanitizeChapterHtml, extractMainText, textToHtml, readableLength } from
 import { makeBookId, uniqueBy, clampInt, normalizeTitle } from '../lib/util.js';
 import { getSetting, getSourceRow, listSourceRows, recordSourceStat, upsertBuiltinSource } from '../lib/db.js';
 
-const BUILTIN_FILES = ['./gutenberg.js', './standardebooks.js', './ctext.js', './gushiwen.js'];
+const BUILTIN_FILES = ['./gutenberg.js', './standardebooks.js', './ctext.js', './gushiwen.js', './zdic.js'];
 
 /**
  * 搜索/推荐结果的短时缓存：公版站很慢，重复搜索不该再等一次。
@@ -361,14 +361,74 @@ export async function fetchChapter({ sourceRow, book, chapter, timeoutMs = 25000
  * 边下边写临时文件，成功后按魔数判断 epub/txt 并改名，失败清理。
  * @returns {{ filePath: string, ext: 'epub'|'txt', size: number }}
  */
-export async function downloadBookFileTo({ url, destPath, timeoutMs = 120000, maxBytes = 60 * 1024 * 1024 }) {
+/**
+ * 分片并发下载：这类网络对单连接限速很狠（实测 15~34KB/s），
+ * 同一文件用 4 路 Range 并发通常能把吞吐拉高 3 倍以上。
+ * 返回 null 表示服务器不支持 Range，调用方回退到单连接下载。
+ */
+async function downloadParallel({ url, destPath, timeoutMs = 60000, maxBytes = 60 * 1024 * 1024, concurrency = 4, chunkSize = 512 * 1024 }) {
+  const probe = await fetch(url, { headers: { range: 'bytes=0-1' }, signal: AbortSignal.timeout(15000) });
+  if (probe.status !== 206) {
+    probe.body?.cancel?.().catch?.(() => {});
+    return null;
+  }
+  const contentRange = probe.headers.get('content-range') || ''; // bytes 0-1/1151583
+  const total = Number(/\/(\d+)$/.exec(contentRange)?.[1] || 0);
+  probe.body?.cancel?.().catch?.(() => {});
+  if (!total || total > maxBytes || total <= chunkSize) return null;
+
+  const chunks = [];
+  for (let start = 0; start < total; start += chunkSize) {
+    chunks.push({ start, end: Math.min(total - 1, start + chunkSize - 1) });
+  }
+
+  const buffers = new Array(chunks.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < chunks.length) {
+      const index = cursor;
+      cursor += 1;
+      const { start, end } = chunks[index];
+      let lastError = null;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          const response = await fetch(url, {
+            headers: { range: `bytes=${start}-${end}`, 'user-agent': 'lunarread/0.1' },
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (response.status !== 206) throw new Error(`HTTP ${response.status}`);
+          buffers[index] = Buffer.from(await response.arrayBuffer());
+          lastError = null;
+          break;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      if (lastError) throw lastError;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, chunks.length) }, worker));
+
+  const tmp = `${destPath}.part`;
+  const handle = fsForCache.openSync(tmp, 'w');
+  try {
+    for (const buffer of buffers) fsForCache.writeSync(handle, buffer);
+  } finally {
+    fsForCache.closeSync(handle);
+  }
+  return { total };
+}
+
+export async function downloadBookFileTo({ url, destPath, timeoutMs = 90000, maxBytes = 60 * 1024 * 1024, attempts = 3 }) {
   const { pipeline } = await import('node:stream/promises');
   const { Readable, Transform } = await import('node:stream');
   assertPublicUrl(url);
 
   const tmp = `${destPath}.part`;
-  let head = Buffer.alloc(0);
+  const deadline = Date.now() + 5 * 60 * 1000; // 整体最多 5 分钟，避免线程被一本书占死
   let total = 0;
+  let head = Buffer.alloc(0);
+  let lastError = null;
 
   const counter = () =>
     new Transform({
@@ -383,46 +443,109 @@ export async function downloadBookFileTo({ url, destPath, timeoutMs = 120000, ma
       },
     });
 
-  const write = async (source) => {
-    await pipeline(source, counter(), fsForCache.createWriteStream(tmp));
-  };
+  /** 从断点续传一次；resumeFrom>0 时服务端必须回 206，否则丢弃重下 */
+  async function streamOnce(resumeFrom) {
+    const headers = { 'user-agent': 'lunarread/0.1', accept: 'application/epub+zip,text/plain,*/*' };
+    if (resumeFrom > 0) headers.range = `bytes=${resumeFrom}-`;
+    const flags = resumeFrom > 0 ? 'a' : 'w';
 
-  try {
+    const write = async (source) => {
+      await pipeline(source, counter(), fsForCache.createWriteStream(tmp, { flags }));
+    };
+
     try {
-      const response = await fetch(url, {
-        redirect: 'follow',
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: { 'user-agent': 'lunarread/0.1', accept: 'application/epub+zip,text/plain,*/*' },
-      });
-      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { fallback: true });
+      const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs), headers });
+      if (!response.ok && response.status !== 206) throw Object.assign(new Error(`HTTP ${response.status}`), { fallback: true });
+      if (resumeFrom > 0 && response.status !== 206) {
+        // 服务端不支持断点续传：丢掉已下载的部分重来
+        total = 0;
+        head = Buffer.alloc(0);
+        fsForCache.rmSync(tmp, { force: true });
+        return streamOnce(0);
+      }
       if (!response.body) throw new Error('响应没有内容');
       await write(Readable.fromWeb(response.body));
+      return;
     } catch (error) {
       if (error?.message?.includes('上限')) throw error;
-      // 走 node:https 兜底通道（部分线路 undici 会稳定失败）
-      head = Buffer.alloc(0);
-      total = 0;
+      // 换 node:https 再试一次（部分线路 undici 会稳定失败）
       const https = await import('node:https');
+      const savedTotal = total;
+      const savedHead = head;
       await new Promise((resolve, reject) => {
-        const request = https.request(
-          url,
-          { family: 4, timeout: timeoutMs, headers: { 'user-agent': 'lunarread/0.1' } },
-          (response) => {
-            if (response.statusCode !== 200) {
-              response.resume();
-              reject(new Error(`HTTP ${response.statusCode}`));
-              return;
-            }
-            write(response).then(resolve, reject);
-          },
-        );
+        const request = https.request(url, { family: 4, timeout: timeoutMs, headers }, (response) => {
+          if (response.statusCode !== 200 && response.statusCode !== 206) {
+            response.resume();
+            reject(new Error(`HTTP ${response.statusCode}`));
+            return;
+          }
+          if (resumeFrom > 0 && response.statusCode !== 206) {
+            total = 0;
+            head = Buffer.alloc(0);
+            fsForCache.rmSync(tmp, { force: true });
+            response.resume();
+            reject(Object.assign(new Error('服务端不支持断点续传'), { restart: true }));
+            return;
+          }
+          write(response).then(resolve, reject);
+        });
         request.on('timeout', () => request.destroy(new Error('下载超时')));
         request.on('error', reject);
         request.end();
+      }).catch((error) => {
+        if (!error?.restart) {
+          total = savedTotal;
+          head = savedHead;
+        }
+        throw error;
       });
     }
+  }
 
-    if (total < 1024) throw new Error('下载到的文件太小，可能不是正文');
+  try {
+    // 先试分片并发（大文件提速明显），不支持 Range 时返回 null
+    if (attempts >= 1 && maxBytes > 1024 * 1024) {
+      try {
+        const parallel = await downloadParallel({ url, destPath, timeoutMs, maxBytes });
+        if (parallel) {
+          const tmpPath = `${destPath}.part`;
+          const headBytes = fsForCache.readFileSync(tmpPath).subarray(0, 16);
+          if (parallel.total < 1024) throw new Error('下载到的文件太小，可能不是正文');
+          if (headBytes.toString('latin1').trimStart().startsWith('<')) {
+            throw new Error('站点返回了网页而不是书文件（可能需要人机验证）');
+          }
+          const ext = headBytes[0] === 0x50 && headBytes[1] === 0x4b ? 'epub' : 'txt';
+          const filePath = `${destPath}.${ext}`;
+          fsForCache.renameSync(tmpPath, filePath);
+          return { filePath, ext, size: parallel.total };
+        }
+      } catch (error) {
+        // 并行失败就回退到单连接续传流程
+        try {
+          fsForCache.rmSync(`${destPath}.part`, { force: true });
+        } catch {
+          /* 忽略 */
+        }
+        total = 0;
+        head = Buffer.alloc(0);
+        lastError = error;
+      }
+    }
+
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        await streamOnce(total);
+        break;
+      } catch (error) {
+        lastError = error;
+        if (error?.restart) continue; // 服务端不支持续传，已经重置过状态
+        if (Date.now() > deadline || total >= maxBytes) break;
+        // 已下载的部分保留，下次带 Range 续上（大文件被限速/掐断时很常见）
+        await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
+      }
+    }
+
+    if (total < 1024) throw lastError || new Error('下载到的文件太小，可能不是正文');
     if (head.subarray(0, 16).toString('latin1').trimStart().startsWith('<')) {
       throw new Error('站点返回了网页而不是书文件（可能需要人机验证）');
     }

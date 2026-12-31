@@ -526,11 +526,17 @@ export async function detail({ key, ctx } = {}) {
     primary?.file.url ||
     (format === 'epub' ? `${BASE}/ebooks/${id}.epub.noimages` : `${BASE}/ebooks/${id}.txt.utf-8`);
 
-  const downloads = formats.map((item) => ({
-    label: item.label,
-    mime: item.mime || mimeFor(item.url),
-    url: item.url,
-  }));
+  // 镜像优先：gutenberg.pglaf.org 在这类线路上比主站快数倍，主站作为兜底
+  const withMirror = (url) => {
+    if (!/^https:\/\/www\.gutenberg\.org\/cache\//.test(url)) return null;
+    return url.replace('https://www.gutenberg.org/', 'https://gutenberg.pglaf.org/');
+  };
+  const downloads = [];
+  for (const item of formats) {
+    const mirror = withMirror(item.url);
+    if (mirror) downloads.push({ label: `${item.label}（镜像）`, mime: item.mime || mimeFor(item.url), url: mirror });
+    downloads.push({ label: item.label, mime: item.mime || mimeFor(item.url), url: item.url });
+  }
   if (!downloads.some((item) => item.url === fileUrl)) {
     downloads.unshift({ label: format === 'epub' ? 'EPUB' : 'TXT (UTF-8)', mime: mimeFor(fileUrl), url: fileUrl });
   }
