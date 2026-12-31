@@ -362,6 +362,122 @@ export async function fetchChapter({ sourceRow, book, chapter, timeoutMs = 25000
  * @returns {{ filePath: string, ext: 'epub'|'txt', size: number }}
  */
 /**
+ * 校验下载结果：EPUB 必须是完整 zip（有 PK\x03\x04 头 + 末尾 EOCD），
+ * TXT 不能含大量 NUL。分片下载一旦有分片少字节，zip 仍能打开但内容残缺，
+ * 表现为「章节不全」——所以必须在入库前挡住。
+ */
+/**
+ * 走一遍 ZIP 中央目录：每条记录的本地头签名必须对得上。
+ * 只查 EOCD 不够——分片拼错时目录还在、数据段已经错位，解出来就是「章节文件全丢」。
+ */
+function validateEpubZip(filePath, size) {
+  const fd = fsForCache.openSync(filePath, 'r');
+  try {
+    const tailSize = Math.min(66 * 1024, size);
+    const tail = Buffer.alloc(tailSize);
+    fsForCache.readSync(fd, tail, 0, tailSize, size - tailSize);
+    const eocdRel = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+    if (eocdRel < 0) return { ok: false, reason: 'EPUB 缺少中央目录（下载不完整）' };
+    const eocdPos = size - tailSize + eocdRel;
+    const eocd = Buffer.alloc(22);
+    fsForCache.readSync(fd, eocd, 0, 22, eocdPos);
+    const entries = eocd.readUInt16LE(10);
+    const cdSize = eocd.readUInt32LE(12);
+    const cdOffset = eocd.readUInt32LE(16);
+    if (cdOffset + cdSize > size) return { ok: false, reason: 'EPUB 中央目录越界（文件被截断）' };
+
+    const cd = Buffer.alloc(cdSize);
+    fsForCache.readSync(fd, cd, 0, cdSize, cdOffset);
+    let at = 0;
+    let counted = 0;
+    const localHeader = Buffer.alloc(4);
+    while (at + 46 <= cd.length) {
+      if (cd.readUInt32LE(at) !== 0x02014b50) break;
+      const nameLen = cd.readUInt16LE(at + 28);
+      const extraLen = cd.readUInt16LE(at + 30);
+      const commentLen = cd.readUInt16LE(at + 32);
+      const localOffset = cd.readUInt32LE(at + 42);
+      if (localOffset + 4 > size) return { ok: false, reason: 'EPUB 条目偏移越界（下载错位）' };
+      fsForCache.readSync(fd, localHeader, 0, 4, localOffset);
+      if (localHeader.readUInt32LE(0) !== 0x04034b50) {
+        return { ok: false, reason: 'EPUB 条目数据错位（分片拼接异常）' };
+      }
+      counted += 1;
+      at += 46 + nameLen + extraLen + commentLen;
+    }
+    if (counted === 0) return { ok: false, reason: 'EPUB 中央目录为空' };
+    if (entries !== 0xffff && counted !== entries) {
+      return { ok: false, reason: `EPUB 条目数不符（期望 ${entries}，实际 ${counted}）` };
+    }
+    return { ok: true, size, entries: counted };
+  } finally {
+    fsForCache.closeSync(fd);
+  }
+}
+
+export function validateBookFile(filePath, ext, { total = null } = {}) {
+  const size = fsForCache.statSync(filePath).size;
+  if (Number.isFinite(total) && total > 0 && size !== total) {
+    return { ok: false, reason: `文件大小不符（期望 ${total}，实际 ${size}）` };
+  }
+  if (size < 1024) return { ok: false, reason: '文件太小，可能不是正文' };
+
+  const readAt = (offset, length) => {
+    const fd = fsForCache.openSync(filePath, 'r');
+    try {
+      const buffer = Buffer.alloc(length);
+      fsForCache.readSync(fd, buffer, 0, length, offset);
+      return buffer;
+    } finally {
+      fsForCache.closeSync(fd);
+    }
+  };
+
+  const head = readAt(0, 16);
+  if (head.subarray(0, 16).toString('latin1').trimStart().startsWith('<')) {
+    return { ok: false, reason: '站点返回了网页而不是书文件（可能需要人机验证）' };
+  }
+  if (ext === 'epub') {
+    if (!(head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04)) {
+      return { ok: false, reason: 'EPUB 头不正确，文件可能被截断' };
+    }
+    return validateEpubZip(filePath, size);
+  }
+  const sample = readAt(0, Math.min(8192, size));
+  if (sample.includes(0)) return { ok: false, reason: '文本文件里出现二进制内容，可能下载错位' };
+  return { ok: true, size };
+}
+
+/** 远端文件总长（一次 Range 探测），用来发现「缓存是旧版/半截」 */
+export async function remoteFileSize(url, timeoutMs = 10000) {
+  try {
+    const response = await fetch(url, {
+      headers: { range: 'bytes=0-0', 'user-agent': 'lunarread/0.1' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const range = response.headers.get('content-range') || '';
+    const type = String(response.headers.get('content-type') || '');
+    try {
+      await response.body?.cancel?.();
+    } catch {
+      /* 忽略 */
+    }
+    // 只信 Content-Range 里的真实总长；错误页/HTML 的 Content-Length 不能当文件大小
+    if (response.status === 206) {
+      const total = Number(/\/(\d+)$/.exec(range)?.[1] || 0);
+      if (total > 0) return total;
+    }
+    if (response.ok && !/text\/html/i.test(type)) {
+      const length = Number(response.headers.get('content-length') || 0);
+      if (length > 0) return length;
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
  * 分片并发下载：这类网络对单连接限速很狠（实测 15~34KB/s），
  * 同一文件用 4 路 Range 并发通常能把吞吐拉高 3 倍以上。
  * 返回 null 表示服务器不支持 Range，调用方回退到单连接下载。
@@ -397,7 +513,12 @@ async function downloadParallel({ url, destPath, timeoutMs = 60000, maxBytes = 6
             signal: AbortSignal.timeout(timeoutMs),
           });
           if (response.status !== 206) throw new Error(`HTTP ${response.status}`);
-          buffers[index] = Buffer.from(await response.arrayBuffer());
+          const buffer = Buffer.from(await response.arrayBuffer());
+          const expected = end - start + 1;
+          if (buffer.length !== expected) {
+            throw new Error(`分片长度不符（期望 ${expected}，实际 ${buffer.length}）`);
+          }
+          buffers[index] = buffer;
           lastError = null;
           break;
         } catch (error) {
@@ -408,6 +529,9 @@ async function downloadParallel({ url, destPath, timeoutMs = 60000, maxBytes = 6
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, chunks.length) }, worker));
+
+  const written = buffers.reduce((sum, buffer) => sum + (buffer?.length || 0), 0);
+  if (written !== total) throw new Error(`分片合计 ${written} 字节，与文件总长 ${total} 不符`);
 
   const tmp = `${destPath}.part`;
   const handle = fsForCache.openSync(tmp, 'w');
@@ -510,11 +634,9 @@ export async function downloadBookFileTo({ url, destPath, timeoutMs = 90000, max
         if (parallel) {
           const tmpPath = `${destPath}.part`;
           const headBytes = fsForCache.readFileSync(tmpPath).subarray(0, 16);
-          if (parallel.total < 1024) throw new Error('下载到的文件太小，可能不是正文');
-          if (headBytes.toString('latin1').trimStart().startsWith('<')) {
-            throw new Error('站点返回了网页而不是书文件（可能需要人机验证）');
-          }
           const ext = headBytes[0] === 0x50 && headBytes[1] === 0x4b ? 'epub' : 'txt';
+          const check = validateBookFile(tmpPath, ext, { total: parallel.total });
+          if (!check.ok) throw new Error(check.reason);
           const filePath = `${destPath}.${ext}`;
           fsForCache.renameSync(tmpPath, filePath);
           return { filePath, ext, size: parallel.total };
@@ -546,10 +668,9 @@ export async function downloadBookFileTo({ url, destPath, timeoutMs = 90000, max
     }
 
     if (total < 1024) throw lastError || new Error('下载到的文件太小，可能不是正文');
-    if (head.subarray(0, 16).toString('latin1').trimStart().startsWith('<')) {
-      throw new Error('站点返回了网页而不是书文件（可能需要人机验证）');
-    }
     const ext = head[0] === 0x50 && head[1] === 0x4b ? 'epub' : 'txt';
+    const check = validateBookFile(tmp, ext);
+    if (!check.ok) throw new Error(check.reason);
     const filePath = `${destPath}.${ext}`;
     fsForCache.renameSync(tmp, filePath);
     return { filePath, ext, size: total };

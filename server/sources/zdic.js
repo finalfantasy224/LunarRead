@@ -11,6 +11,45 @@ const SECTION = /^\/(jingbu|shibu|zibu|jibu)\/\d+\/?$/;
 const ARTICLE = /^\/(jingbu|shibu|zibu|jibu)\/\d+\/[\w-]+\.html$/;
 
 const clean = (value, max = 200) => String(value || '').replace(/\s+/g, ' ').trim().slice(0, max);
+
+const CN_DIGIT = { 〇: 0, 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+const CN_UNIT = { 十: 10, 百: 100, 千: 1000 };
+
+/** 「第一百二十回」→ 120；解析不出来返回 null */
+function chapterNumber(title) {
+  const match = /^第([〇零一二三四五六七八九十百千万两\d]+)[回章卷節节篇]/.exec(String(title || '').trim());
+  if (!match) return null;
+  const raw = match[1];
+  if (/^\d+$/.test(raw)) return Number(raw);
+  let total = 0;
+  let current = 0;
+  for (const char of raw) {
+    if (char in CN_DIGIT) {
+      current = CN_DIGIT[char];
+    } else if (char in CN_UNIT) {
+      total += (current || 1) * CN_UNIT[char];
+      current = 0;
+    } else {
+      return null;
+    }
+  }
+  return total + current;
+}
+
+/**
+ * 汉典的书页是两栏排版，DOM 顺序是「1、3、5…2、4、6…」。
+ * 按回/卷号排一次序，阅读顺序才是对的。
+ */
+function sortChapters(chapters) {
+  const numbered = chapters.map((chapter, index) => ({ chapter, index, num: chapterNumber(chapter.title) }));
+  const known = numbered.filter((item) => item.num != null);
+  if (known.length < chapters.length * 0.8) return chapters;
+  numbered.sort((a, b) => {
+    if (a.num != null && b.num != null && a.num !== b.num) return a.num - b.num;
+    return a.index - b.index;
+  });
+  return numbered.map((item) => item.chapter);
+}
 const absolute = (href) => (href.startsWith('http') ? href : BASE + href);
 
 export const meta = {
@@ -81,6 +120,7 @@ export async function detail({ key, ctx }) {
     chapters.push({ title: name, key: href });
   }
   if (!chapters.length) throw new Error('这本书没有解析出篇目');
+  const ordered = sortChapters(chapters);
 
   const intro = clean(root.querySelector('meta[name="description"]')?.getAttribute('content'), 240) || null;
   return {
@@ -91,8 +131,8 @@ export async function detail({ key, ctx }) {
     lang: 'zh',
     format: 'stream',
     url: absolute(path),
-    totalChapters: chapters.length,
-    chapters: chapters.map((chapter, index) => ({ index, title: chapter.title, key: chapter.key })),
+    totalChapters: ordered.length,
+    chapters: ordered.map((chapter, index) => ({ index, title: chapter.title, key: chapter.key })),
   };
 }
 
@@ -109,8 +149,9 @@ export async function chapter({ key, chapterKey, ctx }) {
   for (const node of body.querySelectorAll('script, style, a, button, .article-tool')) node.remove();
 
   return {
-    // 篇名优先取正文里的第一个标题（站点 h1 有时是栏目名）
-    title: clean(body.querySelector('h2, h1')?.text || root.querySelector('.article-title')?.text, 60),
+    // 篇名以页面 h1 为准（形如「第一回　宴桃園豪傑三結義」）；
+    // .article-title 在部分页面是侧栏推荐的书名，不能优先用
+    title: clean(root.querySelector('h1')?.text || body.querySelector('h2')?.text, 60),
     html: body.innerHTML,
   };
 }

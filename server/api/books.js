@@ -18,6 +18,8 @@ import {
 } from '../lib/util.js';
 import {
   downloadBookFileTo,
+  remoteFileSize,
+  validateBookFile,
   exploreAll,
   fetchBookDetail,
   fetchChapter,
@@ -123,8 +125,10 @@ async function resolveRecord(user, id, { refresh = false } = {}) {
     refresh ||
     (record.format === 'stream'
       ? chapters.length === 0 || unchangedFreshness
-      : // 整本文件：还没缓存且没有候选下载地址时补一次详情（老记录可能只有页面链接）
-        (!record.cached && !record.downloads_json));
+      : // 整本文件：没缓存、没有候选地址、或存的还是 /ebooks/*.images 这类旧变体
+        // （那是另一个版本，章数会少），都补一次详情拿规范缓存地址
+        (!record.cached &&
+          (!record.downloads_json || !/\/cache\/epub\//.test(String(record.url || '')))));
   if (stale) {
     try {
       const detail = await withSourceError(() => fetchBookDetail({ sourceRow, key: record.key }));
@@ -202,6 +206,12 @@ function withMirrorFirst(url) {
 
 function downloadCandidates(record) {
   const urls = [];
+  // Gutenberg 的书 key 就是 ebook id：直接拼规范缓存地址，不必依赖详情页（老记录里常是别的变体）
+  if (record.source_id === 'gutenberg' && /^\d+$/.test(String(record.key || ''))) {
+    const id = record.key;
+    urls.push(`https://gutenberg.pglaf.org/cache/epub/${id}/pg${id}.epub`);
+    urls.push(`https://www.gutenberg.org/cache/epub/${id}/pg${id}.epub`);
+  }
   if (record.url) urls.push(...withMirrorFirst(record.url));
   try {
     for (const item of JSON.parse(record.downloads_json || '[]')) {
@@ -210,20 +220,60 @@ function downloadCandidates(record) {
   } catch {
     /* 旧记录没有候选列表 */
   }
-  return [...new Set(urls)];
+  // 规范缓存地址（/cache/epub/<id>/pg<id>.epub）优先：/ebooks/*.images 这类变体是另一个版本，章数会少
+  const rank = (url) => {
+    if (/\/cache\/epub\//.test(url)) return 0;
+    if (/\.epub\d*\.(images|noimages)|\.kf8|\.kindle/i.test(url)) return 2;
+    return 1;
+  };
+  return [...new Set(urls)].sort((a, b) => rank(a) - rank(b));
 }
 
 /** 同一本书的下载只跑一次：详情页预取与用户点开阅读会同时触发 */
 const fileInflight = new Map();
 
 function ensureFile(record) {
-  if (record.file_path && fs.existsSync(record.file_path)) return Promise.resolve(record);
   const key = record.id;
   const running = fileInflight.get(key);
   if (running) return running;
-  const task = ensureFileInner(record).finally(() => fileInflight.delete(key));
+  const task = (async () => {
+    await remediateCache(record);
+    return ensureFileInner(record);
+  })().finally(() => fileInflight.delete(key));
   fileInflight.set(key, task);
   return task;
+}
+
+/** 缓存体检：结构损坏直接删；缓存超过 6 小时再和远端比一次大小（防半截文件） */
+async function remediateCache(record) {
+  if (!(record.file_path && fs.existsSync(record.file_path))) return;
+
+  const check = validateBookFile(record.file_path, record.format);
+  if (!check.ok) {
+    console.warn(`[books] 缓存损坏已清除：${record.title}（${check.reason}）`);
+    resetCache(record);
+    return;
+  }
+
+  const age = Date.now() - new Date(record.updated_at).getTime();
+  if (age <= 6 * 3600 * 1000) return;
+  const remote = await remoteFileSize(record.url || record.file_path);
+  const local = fs.statSync(record.file_path).size;
+  if (remote > 0 && remote !== local) {
+    console.warn(`[books] 缓存与远端不一致（本地 ${local} / 远端 ${remote}），重新下载：${record.title}`);
+    resetCache(record);
+  }
+}
+
+function resetCache(record) {
+  try {
+    fs.rmSync(record.file_path, { force: true });
+  } catch {
+    /* 忽略 */
+  }
+  updateBook(record.id, { filePath: null, cached: false });
+  record.file_path = null;
+  record.cached = 0;
 }
 
 /** 打开详情页时顺手把整本文件拉下来，等用户点「阅读」时通常已经就绪 */

@@ -308,11 +308,64 @@ export async function loadEpub({ buffer, name = '未命名' }) {
     }
   }
 
-  const chapters = order.map((href, index) => ({
-    index,
-    href,
-    title: titles.get(href) || '第' + (index + 1) + '章',
-  }));
+  // Gutenberg 的中文 EPUB 常把好几回塞进同一个 XHTML，spine 只有几十项。
+  // 这里按正文里的「第N回/章/卷」整段标题再切一次，目录才是真正的回目。
+  // 回目标题在不同版本里有的包在 <p> 里，有的是裸文本（前面是标签结束或换行），两种都要认
+  const SPLIT_MARKER = /(?:^|>|\n)\s*(第[〇零一二三四五六七八九十百千万两\d]{1,8}[回章卷節节篇][^\n<]{0,90})/g;
+  const stripTags = (value) => value.replace(/<[^>]*>/g, ' ').replace(/[\s\u3000]+/g, ' ').trim();
+
+  const chapters = [];
+  let sawMarker = false; // 第一回之前的封面/目录/版权页都不进目录
+  for (const [partIndex, href] of order.entries()) {
+    let text = '';
+    try {
+      text = (await zip.textOf(href)) || '';
+    } catch {
+      text = '';
+    }
+    const marks = [];
+    if (text) {
+      SPLIT_MARKER.lastIndex = 0;
+      let match;
+      while ((match = SPLIT_MARKER.exec(text))) {
+        const title = stripTags(match[1]).slice(0, 80);
+        // 标记的起始位置：跳过前面的 '>' 或换行，避免把上一段的结尾切进来
+        const index = match.index + (match[0].length - match[1].length);
+        if (title) marks.push({ index, title });
+      }
+    }
+    if (marks.length >= 1) {
+      sawMarker = true;
+      // 第一个回目之前的文字通常属于上一回（跨文件被切开），挂到上一章末尾，避免多出「第 N 章」
+      if (marks[0].index > 0) {
+        const previous = chapters[chapters.length - 1];
+        if (previous) {
+          previous.appendments = previous.appendments || [];
+          previous.appendments.push({ href, from: 0, to: marks[0].index });
+        }
+      }
+      for (let i = 0; i < marks.length; i += 1) {
+        chapters.push({
+          href,
+          from: marks[i].index,
+          to: i + 1 < marks.length ? marks[i + 1].index : text.length,
+          title: marks[i].title,
+        });
+      }
+    } else {
+      const isLicense = /THE FULL PROJECT GUTENBERG|START OF THE PROJECT GUTENBERG|END OF THE PROJECT GUTENBERG|Gutenberg License/i.test(text);
+      if (isLicense) continue;
+      // 只跳过最前面几个文件里的封面/目录/题献（内容很短且还没遇到回目）；
+      // 没有回目标记的书（如史記的某些排法）必须原样保留，否则整本会被丢光
+      if (!sawMarker && partIndex < 3 && text.replace(/<[^>]*>/g, '').trim().length < 1200) continue;
+      chapters.push({ href, from: 0, to: text.length, title: titles.get(href) || '' });
+    }
+  }
+  // 没有回目的部分：用卷内标题或序号补名
+  chapters.forEach((chapter, index) => {
+    if (!chapter.title) chapter.title = '第 ' + (index + 1) + ' 章';
+    chapter.index = index;
+  });
 
   /** 图片按需转 blob URL；销毁时统一 revoke。 */
   async function inlineImages(root, chapterPath) {
@@ -339,7 +392,11 @@ export async function loadEpub({ buffer, name = '未命名' }) {
       if (!chapter) throw new Error('章节不存在');
       const data = await zip.bytesOf(chapter.href);
       if (!data) throw new Error('EPUB 内缺少该章节文件');
-      const documentNode = parseMarkup(decodeUtf8(data));
+      let html = decodeUtf8(data);
+      if (Number.isFinite(chapter.from) && Number.isFinite(chapter.to)) {
+        html = html.slice(chapter.from, chapter.to);
+      }
+      const documentNode = parseMarkup(html);
       const body = documentNode.body || documentNode.documentElement;
       await inlineImages(body, chapter.href);
       const fragment = documentNode.createDocumentFragment
@@ -347,6 +404,16 @@ export async function loadEpub({ buffer, name = '未命名' }) {
         : document.createDocumentFragment();
       const context = { path: chapter.href, chapters, doc: document };
       convertChildren(body, context).forEach((child) => fragment.appendChild(child));
+
+      // 跨文件被切开的上一回尾巴：接在本章末尾
+      for (const extra of chapter.appendments || []) {
+        let extraHtml = decodeUtf8(await zip.bytesOf(extra.href));
+        extraHtml = extraHtml.slice(extra.from, extra.to);
+        const extraDoc = parseMarkup(extraHtml);
+        const extraBody = extraDoc.body || extraDoc.documentElement;
+        await inlineImages(extraBody, extra.href);
+        convertChildren(extraBody, { ...context, path: extra.href }).forEach((child) => fragment.appendChild(child));
+      }
       // 目录缺失时用章节内首个标题补标题。
       if (!titles.get(chapter.href)) {
         const heading = fragment.querySelector('h1, h2, h3');
